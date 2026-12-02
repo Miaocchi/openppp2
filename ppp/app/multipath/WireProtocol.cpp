@@ -119,7 +119,7 @@ bool Valid(const CreateRequest& value) noexcept {
 }
 bool Valid(const CreateResponse& value) noexcept {
     return value.result >= CreateResult::Accepted && value.result <= CreateResult::Conflict &&
-        value.grace_ms <= MaxGraceMilliseconds &&
+        value.grace_ms <= MaxGraceMilliseconds && (!value.fast_resume_handshake || value.fast_resume) &&
         (value.result != CreateResult::Accepted && value.result != CreateResult::Duplicate ||
             value.generation != 0 && value.grace_ms != 0);
 }
@@ -128,6 +128,24 @@ bool Valid(const QueryRequest& value) noexcept {
         !value.authenticated_identity.empty() && value.authenticated_identity.size() <= MaxIdentityBytes &&
         !value.request_id.empty() && value.request_id.size() <= MaxRequestIdBytes &&
         !value.carrier_id.empty() && value.carrier_id.size() <= MaxCarrierIdBytes;
+}
+
+constexpr std::uint8_t FailoverFlag = 1;
+constexpr std::uint8_t FastResumeFlag = 2;
+constexpr std::uint8_t FastResumeHandshakeFlag = 4;
+
+std::uint8_t CreateFlags(const CreateResponse& value) noexcept {
+    return (value.failover ? FailoverFlag : 0) | (value.fast_resume ? FastResumeFlag : 0) |
+        (value.fast_resume_handshake ? FastResumeHandshakeFlag : 0);
+}
+
+bool ReadCreateFlags(Reader& reader, CreateResponse& value) noexcept {
+    std::uint8_t flags = 0;
+    if (!reader.U8(flags) || (flags & ~(FailoverFlag | FastResumeFlag | FastResumeHandshakeFlag)) != 0) return false;
+    value.failover = (flags & FailoverFlag) != 0;
+    value.fast_resume = (flags & FastResumeFlag) != 0;
+    value.fast_resume_handshake = (flags & FastResumeHandshakeFlag) != 0;
+    return !value.fast_resume_handshake || value.fast_resume;
 }
 
 } // namespace
@@ -154,7 +172,7 @@ bool EncodeCreateResponse(const CreateResponse& v, std::vector<std::uint8_t>& ou
     Writer w;
     return Valid(v) && Begin(w) && w.U8(static_cast<std::uint8_t>(v.result)) && w.Bytes(v.client_session_id) &&
         w.Bytes(v.session_id) && w.Uint64(v.generation) && w.Bytes(v.credential) && w.U32(v.grace_ms) &&
-        w.U8(v.failover ? 1 : 0) && w.Finish(out);
+        w.U8(CreateFlags(v)) && w.Finish(out);
 }
 bool DecodeCreateResponse(const std::uint8_t* data, std::size_t size, CreateResponse& v) noexcept {
     if (data == nullptr || size > MaxPayloadBytes) return false;
@@ -164,15 +182,13 @@ bool DecodeCreateResponse(const std::uint8_t* data, std::size_t size, CreateResp
     x.result = static_cast<CreateResult>(result);
     if (!r.Bytes(x.client_session_id) || !r.Bytes(x.session_id) || !r.Uint64(x.generation) ||
         !r.Bytes(x.credential) || !r.U32(x.grace_ms)) return false;
-    std::uint8_t failover = 0;
-    if (!r.U8(failover) || failover > 1 || !r.Done() || !Valid(x)) return false;
-    x.failover = failover != 0;
+    if (!ReadCreateFlags(r, x) || !r.Done() || !Valid(x)) return false;
     v = x; return true;
 }
 bool EncodeJoinRequest(const JoinRequest& v, std::vector<std::uint8_t>& out) noexcept {
     Writer w;
     if ((v.operation != JoinOperation::Join && v.operation != JoinOperation::Resume) ||
-        (v.phase != JoinPhase::Reserve && v.phase != JoinPhase::Confirm && v.phase != JoinPhase::Commit) ||
+        !IsJoinPhase(v.operation, v.phase) ||
         v.authenticated_identity.empty() || v.authenticated_identity.size() > MaxIdentityBytes ||
         v.request_id.empty() || v.request_id.size() > MaxRequestIdBytes ||
         v.carrier_id.empty() || v.carrier_id.size() > MaxCarrierIdBytes) return false;
@@ -181,35 +197,44 @@ bool EncodeJoinRequest(const JoinRequest& v, std::vector<std::uint8_t>& out) noe
         w.String(v.carrier_id, MaxCarrierIdBytes) && w.Bytes(v.client_session_id) && w.Bytes(v.session_id) &&
         w.Uint64(v.generation) && w.Uint64(v.peer_committed_operation_sequence) &&
         w.Bytes(v.client_nonce) && w.Bytes(v.server_nonce) &&
-        w.Bytes(v.candidate_binding) && w.Bytes(v.proof) && w.Finish(out);
+        w.Bytes(v.candidate_binding) && w.Bytes(v.proof) &&
+        (v.phase != JoinPhase::FastResumeHandshake ||
+            (w.Bytes(v.client_handshake) && w.U32(v.client_handshake_kf))) && w.Finish(out);
 }
 bool DecodeJoinRequest(const std::uint8_t* data, std::size_t size, JoinRequest& v) noexcept {
     if (data == nullptr || size > MaxPayloadBytes) return false;
     Reader r(data, size); JoinRequest x; std::uint8_t operation = 0, phase = 0;
     if (!Begin(r) || !r.U8(operation) || !r.U8(phase) ||
-        (operation != static_cast<std::uint8_t>(JoinOperation::Join) && operation != static_cast<std::uint8_t>(JoinOperation::Resume)) ||
-        (phase < static_cast<std::uint8_t>(JoinPhase::Reserve) || phase > static_cast<std::uint8_t>(JoinPhase::Commit))) return false;
-    x.operation = static_cast<JoinOperation>(operation); x.phase = static_cast<JoinPhase>(phase);
+        (operation != static_cast<std::uint8_t>(JoinOperation::Join) && operation != static_cast<std::uint8_t>(JoinOperation::Resume))) return false;
+    x.operation = static_cast<JoinOperation>(operation);
+    x.phase = static_cast<JoinPhase>(phase);
+    if (!IsJoinPhase(x.operation, x.phase)) return false;
     if (!r.String(x.authenticated_identity, MaxIdentityBytes) || !r.String(x.request_id, MaxRequestIdBytes) ||
         !r.String(x.carrier_id, MaxCarrierIdBytes) || !r.Bytes(x.client_session_id) || !r.Bytes(x.session_id) ||
         !r.Uint64(x.generation) || !r.Uint64(x.peer_committed_operation_sequence) ||
         !r.Bytes(x.client_nonce) || !r.Bytes(x.server_nonce) ||
-        !r.Bytes(x.candidate_binding) || !r.Bytes(x.proof) || !r.Done()) return false;
+        !r.Bytes(x.candidate_binding) || !r.Bytes(x.proof) ||
+        (x.phase == JoinPhase::FastResumeHandshake &&
+            (!r.Bytes(x.client_handshake) || !r.U32(x.client_handshake_kf))) || !r.Done()) return false;
     v = std::move(x); return true;
 }
-bool EncodeJoinResponse(const JoinResponse& v, std::vector<std::uint8_t>& out) noexcept {
+bool EncodeJoinResponse(const JoinResponse& v, std::vector<std::uint8_t>& out,
+    bool with_handshake) noexcept {
     Writer w;
     if (v.result > JoinResult::Capacity) return false;
     return Begin(w) && w.U8(static_cast<std::uint8_t>(v.result)) && w.Bytes(v.server_nonce) &&
         w.Bytes(v.proof) && w.Uint64(v.generation) &&
-        w.Uint64(v.server_committed_operation_sequence) && w.Finish(out);
+        w.Uint64(v.server_committed_operation_sequence) &&
+        (!with_handshake || w.Bytes(v.server_handshake)) && w.Finish(out);
 }
-bool DecodeJoinResponse(const std::uint8_t* data, std::size_t size, JoinResponse& v) noexcept {
+bool DecodeJoinResponse(const std::uint8_t* data, std::size_t size, JoinResponse& v,
+    bool with_handshake) noexcept {
     if (data == nullptr || size > MaxPayloadBytes) return false;
     Reader r(data, size); JoinResponse x; std::uint8_t result = 0;
     if (!Begin(r) || !r.U8(result) || result > static_cast<std::uint8_t>(JoinResult::Capacity) ||
         !r.Bytes(x.server_nonce) || !r.Bytes(x.proof) || !r.Uint64(x.generation) ||
-        !r.Uint64(x.server_committed_operation_sequence) || !r.Done()) return false;
+        !r.Uint64(x.server_committed_operation_sequence) ||
+        (with_handshake && !r.Bytes(x.server_handshake)) || !r.Done()) return false;
     x.result = static_cast<JoinResult>(result); v = x; return true;
 }
 bool EncodeQueryRequest(const QueryRequest& v, std::vector<std::uint8_t>& out) noexcept {
@@ -237,7 +262,7 @@ bool EncodeQueryResponse(const QueryResponse& v, std::vector<std::uint8_t>& out)
         if (!Valid(v.create)) return false;
         return w.U8(0) && w.U8(static_cast<std::uint8_t>(v.create.result)) && w.Bytes(v.create.client_session_id) &&
             w.Bytes(v.create.session_id) && w.Uint64(v.create.generation) && w.Bytes(v.create.credential) &&
-            w.U32(v.create.grace_ms) && w.U8(v.create.failover ? 1 : 0) && w.Finish(out);
+            w.U32(v.create.grace_ms) && w.U8(CreateFlags(v.create)) && w.Finish(out);
     }
     if (v.operation == QueryOperation::Join) {
         if (v.join.result > JoinResult::Capacity) return false;
@@ -259,10 +284,7 @@ bool DecodeQueryResponse(const std::uint8_t* data, std::size_t size, QueryRespon
         x.create.result = static_cast<CreateResult>(result);
         if (!r.Bytes(x.create.client_session_id) || !r.Bytes(x.create.session_id) || !r.Uint64(x.create.generation) ||
             !r.Bytes(x.create.credential) || !r.U32(x.create.grace_ms)) return false;
-        std::uint8_t failover = 0;
-        if (!r.U8(failover) || failover > 1 || !r.Done()) return false;
-        x.create.failover = failover != 0;
-        if (!Valid(x.create)) return false;
+        if (!ReadCreateFlags(r, x.create) || !r.Done() || !Valid(x.create)) return false;
     } else {
         if (result > static_cast<std::uint8_t>(JoinResult::Capacity)) return false;
         x.join.result = static_cast<JoinResult>(result);

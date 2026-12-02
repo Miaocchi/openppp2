@@ -1,10 +1,12 @@
 #include <ppp/app/multipath/PathDialer.h>
 
 #include <ppp/net/Socket.h>
+#include <ppp/diagnostics/TelemetryFwd.h>
 #include <ppp/threading/Executors.h>
 #include <ppp/coroutines/asio/asio.h>
 #include <ppp/transmissions/IWebsocketTransmission.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <string>
@@ -145,6 +147,7 @@ namespace ppp::app::multipath {
             return nullptr;
         }
 
+        const auto dns_started = std::chrono::steady_clock::now();
         std::shared_ptr<boost::asio::ip::tcp::resolver> resolver = strand
             ? ppp::make_shared_object<boost::asio::ip::tcp::resolver>(*strand)
             : ppp::make_shared_object<boost::asio::ip::tcp::resolver>(*context);
@@ -196,85 +199,206 @@ namespace ppp::app::multipath {
             return nullptr;
         }
 
-        std::size_t endpoint_attempts = 0;
-        for (const auto& resolved : *resolve_results) {
-            if (endpoint_attempts++ >= 16) {
-                break;
+        using Clock = std::chrono::steady_clock;
+        ppp::telemetry::Histogram("multipath.dial.dns_ms",
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - dns_started).count());
+        Endpoints endpoints;
+        try {
+            for (const auto& resolved : *resolve_results) {
+                const auto endpoint = resolved.endpoint();
+                if (std::find(endpoints.begin(), endpoints.end(), endpoint) == endpoints.end()) {
+                    endpoints.push_back(endpoint);
+                }
+                if (endpoints.size() == 16) break;
             }
-            if (!attempt->IsActive()) {
-                break;
-            }
+        }
+        catch (...) { return nullptr; }
+        return ConnectResolved(context, strand, configuration, path, attempt, std::move(endpoints),
+            acquire_address, protect, create_transmission, y);
+    }
 
-            const auto endpoint = resolved.endpoint();
-            std::shared_ptr<void> endpoint_lifetime;
-            if (acquire_address && !acquire_address(endpoint.address(), endpoint_lifetime)) {
-                continue;
+    PathDialer::TransmissionPtr PathDialer::ConnectResolved(
+        const ContextPtr& context, const StrandPtr& strand,
+        const std::shared_ptr<ppp::configurations::AppConfiguration>& configuration,
+        const ppp::configurations::MultipathConfiguration::Path& path,
+        const std::shared_ptr<PathAttempt>& attempt, Endpoints endpoints,
+        const AddressLeaseAcquire& acquire_address, const Protector& protect,
+        const TransmissionFactory& create_transmission, ppp::coroutines::YieldContext& y) noexcept {
+        if (!context || !configuration || !attempt || !attempt->IsActive() ||
+            !create_transmission || endpoints.empty()) return nullptr;
+
+        using Clock = std::chrono::steady_clock;
+        using YieldContext = ppp::coroutines::YieldContext;
+        constexpr auto stagger = std::chrono::milliseconds(250);
+        if (endpoints.size() > 16) endpoints.resize(16);
+        if (endpoints.size() > 2) {
+            auto second = endpoints.begin() + 1;
+            auto other_family = std::find_if(second, endpoints.end(), [&](const auto& endpoint) {
+                return endpoint.protocol() != endpoints.front().protocol();
+            });
+            if (other_family != endpoints.end()) std::rotate(second, other_family, other_family + 1);
+        }
+
+        // The parent prepares sockets. Each candidate publishes TCP and upgrade
+        // completions independently so a pending upgrade cannot stall dialing.
+        struct Wake final {
+            std::mutex mutex;
+            YieldContext::Anchor anchor;
+
+            void Notify() noexcept {
+                YieldContext::Anchor waiting;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    waiting = anchor;
+                }
+                waiting.R();
             }
-            auto socket = strand
-                ? ppp::make_shared_object<Socket>(*strand)
+        };
+        enum class Result { Connecting, Connected, Upgrading, Ready, Failed, Cancelled };
+        struct Candidate final {
+            SocketPtr socket;
+            std::shared_ptr<void> lease;
+            std::shared_ptr<std::atomic<Result>> result;
+            TransmissionPtr transmission;
+
+            void Cancel() noexcept {
+                if (result) result->store(Result::Cancelled, std::memory_order_release);
+                if (transmission) transmission->Dispose();
+                if (socket) ppp::net::Socket::Closesocket(socket);
+                *this = {};
+            }
+        };
+        std::array<Candidate, 2> candidates;
+        const auto wake = ppp::make_shared_object<Wake>();
+        const auto timer = strand ? ppp::make_shared_object<boost::asio::steady_timer>(*strand)
+            : ppp::make_shared_object<boost::asio::steady_timer>(*context);
+        if (!wake || !timer || !attempt->AddCancel([wake]() noexcept { wake->Notify(); })) return nullptr;
+
+        const auto begin = [&](const boost::asio::ip::tcp::endpoint& endpoint, Candidate& candidate) noexcept {
+            Candidate pending;
+            if (acquire_address && !acquire_address(endpoint.address(), pending.lease)) return false;
+            pending.socket = strand ? ppp::make_shared_object<Socket>(*strand)
                 : ppp::make_shared_object<Socket>(*context);
-            if (!socket) {
-                break;
-            }
-            if (!attempt->AddCancel([socket]() noexcept { ppp::net::Socket::Closesocket(socket); })) {
-                break;
-            }
+            pending.result = ppp::make_shared_object<std::atomic<Result>>(Result::Connecting);
+            if (!pending.socket || !pending.result) return false;
+            const auto& socket = pending.socket;
+            const std::weak_ptr<Socket> weak_socket = socket;
+            if (!attempt->AddCancel([weak_socket]() noexcept {
+                if (auto socket = weak_socket.lock()) ppp::net::Socket::Closesocket(socket);
+            })) return false;
 
             boost::system::error_code ec;
             socket->open(endpoint.protocol(), ec);
-            if (ec) {
-                ppp::net::Socket::Closesocket(socket);
-                continue;
-            }
-
-            // Match the primary TCP connect path: window overrides and
-            // transport options (keepalive, TOS, TCP_NODELAY, Fast Open) must
-            // be applied while the socket is open and before connect, so
-            // multipath carriers use the same configuration as the main link.
+            if (ec) return false;
             ppp::net::Socket::SetWindowSizeIfNotZero(
                 socket->native_handle(), configuration->tcp.cwnd, configuration->tcp.rwnd);
-            ppp::net::Socket::AdjustSocketOptional(*socket,
-                endpoint.address().is_v4(), configuration->tcp.fast_open,
-                configuration->tcp.turbo || configuration->mux.intent.enabled);
+            ppp::net::Socket::AdjustSocketOptional(*socket, endpoint.address().is_v4(),
+                configuration->tcp.fast_open, configuration->tcp.turbo || configuration->mux.intent.enabled);
+            if ((protect && !protect(socket, endpoint, y)) || !attempt->IsActive()) return false;
 
-            if ((protect && !protect(socket, endpoint, y)) || !attempt->IsActive()) {
-                ppp::net::Socket::Closesocket(socket);
+            const auto started = Clock::now();
+            try {
+                socket->async_connect(endpoint, [wake, result = pending.result, started](
+                    const boost::system::error_code& error) noexcept {
+                    if (error != boost::asio::error::operation_aborted) {
+                        ppp::telemetry::Histogram("multipath.dial.tcp_ms",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count());
+                    }
+                    auto expected = Result::Connecting;
+                    if (result->compare_exchange_strong(expected, error ? Result::Failed : Result::Connected)) {
+                        wake->Notify();
+                    }
+                });
+            }
+            catch (...) { return false; }
+            candidate = std::move(pending);
+            return true;
+        };
+
+        const auto start_upgrade = [&](Candidate& candidate) noexcept {
+            candidate.transmission = create_transmission(path, candidate.socket);
+            if (!candidate.transmission) return Result::Failed;
+            const std::weak_ptr<ppp::transmissions::ITransmission> weak_transmission = candidate.transmission;
+            if (!attempt->AddCancel([weak_transmission]() noexcept {
+                if (auto transmission = weak_transmission.lock()) transmission->Dispose();
+            })) return Result::Failed;
+
+            auto ws = std::dynamic_pointer_cast<ppp::transmissions::IWebsocketTransmission>(candidate.transmission);
+            auto wss = std::dynamic_pointer_cast<ppp::transmissions::ISslWebsocketTransmission>(candidate.transmission);
+            if (!ws && !wss) return Result::Ready;
+
+            candidate.result->store(Result::Upgrading, std::memory_order_release);
+            const bool spawned = YieldContext::Spawn(configuration->GetBufferAllocator().get(),
+                *context, strand.get(), [ws, wss, wake, result = candidate.result](
+                    YieldContext& upgrade_y) noexcept {
+                    if (result->load(std::memory_order_acquire) != Result::Upgrading) return;
+                    const auto started = Clock::now();
+                    const bool ok = ws ? ws->UpgradeOnly(true, upgrade_y) : wss->UpgradeOnly(true, upgrade_y);
+                    auto expected = Result::Upgrading;
+                    if (result->compare_exchange_strong(expected, ok ? Result::Ready : Result::Failed)) {
+                        ppp::telemetry::Histogram("multipath.dial.upgrade_ms",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count());
+                        wake->Notify();
+                    }
+                });
+            return spawned ? Result::Upgrading : Result::Failed;
+        };
+
+        std::size_t next = 0;
+        auto next_launch = Clock::time_point::min();
+        TransmissionPtr winner;
+        while (attempt->IsActive()) {
+            // Consume completed attempts before launching any more sockets.
+            for (auto& candidate : candidates) {
+                if (!candidate.result) continue;
+                auto result = candidate.result->load(std::memory_order_acquire);
+                if (result == Result::Connected) result = start_upgrade(candidate);
+                if (result == Result::Connecting || result == Result::Upgrading) continue;
+                if (result == Result::Ready && attempt->AddLifetime(candidate.lease)) {
+                    winner = std::move(candidate.transmission);
+                    candidate = {};
+                    break;
+                }
+                candidate.Cancel();
+                next_launch = Clock::time_point::min();
+                if (!attempt->IsActive()) break;
+            }
+            if (winner || !attempt->IsActive()) break;
+
+            auto free = std::find_if(candidates.begin(), candidates.end(),
+                [](const Candidate& candidate) { return !candidate.result; });
+            const bool can_launch = free != candidates.end() && next < endpoints.size();
+            if (can_launch && Clock::now() >= next_launch) {
+                if (begin(endpoints[next++], *free)) next_launch = Clock::now() + stagger;
                 continue;
             }
+            if (!can_launch && !candidates[0].result && !candidates[1].result) break;
 
-            const bool connected = ppp::coroutines::asio::async_connect(*socket, endpoint, y);
-            if (!connected || !attempt->IsActive()) {
-                ppp::net::Socket::Closesocket(socket);
+            const auto waiting = y.Arm();
+            if (!waiting) break;
+            {
+                std::lock_guard<std::mutex> lock(wake->mutex);
+                wake->anchor = waiting;
+            }
+            // A completion may have arrived before the anchor was published.
+            if (!attempt->IsActive() || std::any_of(candidates.begin(), candidates.end(),
+                [](const Candidate& candidate) {
+                    if (!candidate.result) return false;
+                    const auto result = candidate.result->load(std::memory_order_acquire);
+                    return result != Result::Connecting && result != Result::Upgrading;
+                })) {
                 continue;
             }
-
-            TransmissionPtr transmission = create_transmission(path, socket);
-            if (!transmission) {
-                ppp::net::Socket::Closesocket(socket);
-                continue;
+            if (can_launch) {
+                timer->expires_at(next_launch);
+                timer->async_wait([waiting](const boost::system::error_code& ec) noexcept {
+                    if (!ec) waiting.R();
+                });
             }
-            if (!attempt->AddCancel([transmission]() noexcept { transmission->Dispose(); })) {
-                transmission->Dispose();
-                return nullptr;
-            }
-
-            bool upgraded = true;
-            if (auto websocket = std::dynamic_pointer_cast<ppp::transmissions::IWebsocketTransmission>(transmission)) {
-                upgraded = websocket->UpgradeOnly(true, y);
-            }
-            elif(auto websocket = std::dynamic_pointer_cast<ppp::transmissions::ISslWebsocketTransmission>(transmission)) {
-                upgraded = websocket->UpgradeOnly(true, y);
-            }
-            if (!upgraded) {
-                transmission->Dispose();
-                continue;
-            }
-            if (!attempt->AddLifetime(endpoint_lifetime)) {
-                transmission->Dispose();
-                return nullptr;
-            }
-            return transmission;
+            y.Suspend(waiting);
+            if (can_launch) ppp::net::Socket::Cancel(*timer);
         }
-        return nullptr;
+        for (auto& candidate : candidates) candidate.Cancel();
+        return winner;
     }
 }

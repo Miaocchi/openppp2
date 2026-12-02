@@ -284,6 +284,60 @@ BOOST_AUTO_TEST_CASE(path_control_owner_tracks_legacy_lifecycle) {
     BOOST_TEST(static_cast<int>(snapshot.state) == static_cast<int>(mp::PathState::Probing));
 }
 
+BOOST_AUTO_TEST_CASE(last_carrier_loss_allows_a_bounded_immediate_primary_retry) {
+    mp::PathManager manager;
+    BOOST_REQUIRE(manager.Start(MakeConfig(1, 1, 1, 1)));
+    mp::PathManager::Attempt initial, retry;
+    BOOST_REQUIRE(manager.BeginAttempt(10, initial));
+    BOOST_REQUIRE(manager.MarkJoined(initial));
+
+    bool immediate = false;
+    BOOST_REQUIRE(manager.CarrierLost(initial, 100, &immediate));
+    BOOST_TEST(immediate);
+    BOOST_REQUIRE(manager.BeginAttempt(100, retry));
+    BOOST_REQUIRE(manager.MarkJoined(retry));
+
+    BOOST_REQUIRE(manager.CarrierLost(retry, 101, &immediate));
+    BOOST_TEST(!immediate);
+    BOOST_TEST(!manager.BeginAttempt(101, retry));
+    mp::PathManager::SlotSnapshot slot;
+    BOOST_REQUIRE(manager.GetSlot(0, slot));
+    BOOST_REQUIRE(manager.BeginAttempt(slot.retry_at_ms, retry));
+    BOOST_REQUIRE(manager.MarkJoined(retry));
+    BOOST_REQUIRE(manager.CarrierLost(retry, slot.retry_at_ms + 1, &immediate));
+    BOOST_TEST(immediate);
+    BOOST_REQUIRE(manager.BeginAttempt(slot.retry_at_ms + 1, retry));
+    BOOST_REQUIRE(manager.Fail(retry, slot.retry_at_ms + 2, mp::PathManager::Failure::Network));
+    BOOST_TEST(!manager.BeginAttempt(slot.retry_at_ms + 2, retry));
+}
+
+BOOST_AUTO_TEST_CASE(primary_loss_with_another_live_carrier_keeps_backoff) {
+    mp::PathManager manager;
+    BOOST_REQUIRE(manager.Start(MakeConfig(2, 1, 2, 2)));
+    mp::PathManager::Attempt primary, child, retry;
+    BOOST_REQUIRE(manager.BeginAttempt(10, primary));
+    BOOST_REQUIRE(manager.BeginAttempt(10, child));
+    BOOST_REQUIRE(manager.MarkJoined(primary));
+    BOOST_REQUIRE(manager.MarkJoined(child));
+
+    bool immediate = true;
+    BOOST_REQUIRE(manager.CarrierLost(primary, 100, &immediate));
+    BOOST_TEST(!immediate);
+    BOOST_TEST(!manager.BeginAttempt(100, retry));
+
+    BOOST_REQUIRE(manager.CarrierLost(child, 150, &immediate));
+    BOOST_TEST(immediate);
+    BOOST_TEST(manager.JoinedCarriers() == 0u);
+    BOOST_REQUIRE(manager.BeginAttempt(150, retry));
+    BOOST_TEST(retry.path_index == child.path_index);
+    BOOST_TEST(manager.ActiveAttempts() == 1u);
+
+    BOOST_TEST(!manager.CarrierLost(child, 151, &immediate));
+    BOOST_TEST(!immediate);
+    BOOST_REQUIRE(manager.Fail(retry, 152, mp::PathManager::Failure::Network));
+    BOOST_TEST(!manager.BeginAttempt(152, retry));
+}
+
 BOOST_AUTO_TEST_CASE(planned_retirement_releases_slot_without_failure_backoff) {
     mp::PathManager manager;
     BOOST_REQUIRE(manager.Start(MakeConfig(1, 1, 1, 1)));

@@ -2414,6 +2414,10 @@ namespace ppp {
                             result.response.grace_ms = static_cast<std::uint32_t>(
                                 std::chrono::duration_cast<std::chrono::milliseconds>(ticket.grace).count());
                             result.response.failover = requested.failover;
+                            result.response.fast_resume =
+                                requested.request_id.rfind(FastResumeCreatePrefix, 0) == 0;
+                            result.response.fast_resume_handshake =
+                                requested.request_id.rfind(FastResumeHandshakeCreatePrefix, 0) == 0;
                             OPENSSL_cleanse(entry->create_result.credential.data(),
                                 entry->create_result.credential.size());
                             entry->create_request_id.assign(requested.request_id.begin(), requested.request_id.end());
@@ -2535,10 +2539,11 @@ namespace ppp {
                 }
 
                 std::vector<ControlMessage> replay_control_messages;
+                bool with_handshake = false;
                 if (!committed_on_this_carrier) {
-                    JoinRequest reserve_request;
+                    JoinRequest first_request;
                     if (initial_type == static_cast<std::uint8_t>(RecordType::JoinRequest)) {
-                        if (!DecodeJoinRequest(initial_payload.data(), initial_payload.size(), reserve_request)) {
+                        if (!DecodeJoinRequest(initial_payload.data(), initial_payload.size(), first_request)) {
                             ClearSensitivePayload(initial_payload);
                             return STATUS_ERROR;
                         }
@@ -2548,24 +2553,36 @@ namespace ppp {
                         std::uint8_t type = 0;
                         std::vector<std::uint8_t> payload;
                         if (!read_record(type, payload) || type != static_cast<std::uint8_t>(RecordType::JoinRequest) ||
-                            !DecodeJoinRequest(payload.data(), payload.size(), reserve_request)) {
+                            !DecodeJoinRequest(payload.data(), payload.size(), first_request)) {
                             ClearSensitivePayload(payload);
                             return STATUS_ERROR;
                         }
                         ClearSensitivePayload(payload);
                     }
-                    if (reserve_request.phase != JoinPhase::Reserve ||
-                        reserve_request.authenticated_identity != authenticated_identity ||
-                        !verify_candidate(reserve_request.client_session_id, reserve_request.request_id,
-                            reserve_request.carrier_id, reserve_request.client_nonce,
-                            reserve_request.candidate_binding)) {
+                    const bool fast_resume = IsFastResume(first_request.phase);
+                    with_handshake = first_request.phase == JoinPhase::FastResumeHandshake;
+                    if ((fast_resume && initial_type != static_cast<std::uint8_t>(RecordType::JoinRequest)) ||
+                        (!fast_resume && first_request.phase != JoinPhase::Reserve) ||
+                        first_request.authenticated_identity != authenticated_identity ||
+                        !verify_candidate(first_request.client_session_id, first_request.request_id,
+                            first_request.carrier_id, first_request.client_nonce,
+                            first_request.candidate_binding)) {
                         ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::ProtocolPacketActionInvalid);
                         return STATUS_ERROR;
                     }
-                    if (!negotiate_binary_framing(reserve_request.carrier_id)) return STATUS_ERROR;
-                    logical_id = ClientSessionIdToInt128(reserve_request.client_session_id);
+                    if (!negotiate_binary_framing(first_request.carrier_id)) return STATUS_ERROR;
+                    logical_id = ClientSessionIdToInt128(first_request.client_session_id);
                     entry = find_entry(logical_id);
                     if (!entry) return STATUS_ERROR;
+
+                    SessionId server_handshake{};
+                    if (with_handshake) {
+                        Int128 ivv = 0;
+                        if (!secured->AcceptFastResumeClientHandshake(
+                                ClientSessionIdToInt128(first_request.client_handshake),
+                                first_request.client_handshake_kf, ivv)) return STATUS_ERROR;
+                        server_handshake = ClientSessionIdFromInt128(ivv);
+                    }
 
                     const auto run_join_phase = [&](const JoinRequest& request, JoinPhase phase,
                         JoinResponse& response_value, MultipathCarrierRegistration* out_registration,
@@ -2582,7 +2599,7 @@ namespace ppp {
                             configuration->server.multipath.max_connections);
                         const auto connection = secured;
                         if (!RunOnMultipathOwner(owner_context, owner_strand, y,
-                            [entry, request, phase, server_connection_limit, connection]() noexcept {
+                            [entry, request, phase, server_connection_limit, connection, server_handshake]() noexcept {
                                 PhaseOutcome result;
                                 const TimePoint now = Clock::now();
                                 if (phase == JoinPhase::Reserve) {
@@ -2615,12 +2632,27 @@ namespace ppp {
                                         result.response.result = JoinResult::Capacity;
                                         return result;
                                     }
+                                    const bool fast_resume = IsFastResume(phase);
+                                    if (phase == JoinPhase::FastResumeHandshake &&
+                                        !entry->create_result.fast_resume_handshake) return result;
+                                    if (fast_resume && (!entry->create_result.fast_resume ||
+                                        snap.generation == std::numeric_limits<std::uint64_t>::max() ||
+                                        !entry->control.CanAdvanceGeneration(snap.generation + 1,
+                                            request.peer_committed_operation_sequence))) return result;
+
                                     const std::uint64_t connection_generation =
-                                        ++entry->next_connection_generation;
-                                    const JoinResult status = entry->joins.Commit(entry->session,
-                                        request, connection_generation, now, result.response);
+                                        entry->next_connection_generation + 1;
+                                    const JoinResult status = fast_resume
+                                        ? entry->joins.CommitFastResume(entry->session, request,
+                                            connection_generation, now, result.response,
+                                            entry->control.ReceiveOperationCommitted(),
+                                            entry->control.PeerOperationAcknowledged(),
+                                            entry->control.LastOperationAllocated(), server_handshake)
+                                        : entry->joins.Commit(entry->session, request,
+                                            connection_generation, now, result.response);
                                     result.accepted = status == JoinResult::Committed;
                                     if (result.accepted) {
+                                        entry->next_connection_generation = connection_generation;
                                         const auto committed = entry->session.Snapshot();
                                         if (request.operation == JoinOperation::Resume &&
                                             !entry->control.AdvanceGeneration(committed.generation,
@@ -2641,24 +2673,22 @@ namespace ppp {
                                         entry->carriers[carrier_key] =
                                             MultipathSessionEntry::Carrier{committed.generation,
                                                 connection_generation, connection};
-                                        const ppp::string request_key(request.request_id.begin(), request.request_id.end());
-                                        entry->committed_requests[request_key] = result.registration;
-                                        entry->committed_candidate_bindings[request_key] =
-                                            request.candidate_binding;
-                                        entry->committed_order.push_back(request_key);
-                                        while (entry->committed_order.size() > ppp::app::multipath::MaxControlWindow) {
-                                            const ppp::string oldest = std::move(entry->committed_order.front());
-                                            entry->committed_order.pop_front();
-                                            auto binding = entry->committed_candidate_bindings.find(oldest);
-                                            if (binding != entry->committed_candidate_bindings.end()) {
-                                                OPENSSL_cleanse(binding->second.data(), binding->second.size());
-                                                entry->committed_candidate_bindings.erase(binding);
+                                        if (!fast_resume) {
+                                            const ppp::string request_key(request.request_id.begin(), request.request_id.end());
+                                            entry->committed_requests[request_key] = result.registration;
+                                            entry->committed_candidate_bindings[request_key] =
+                                                request.candidate_binding;
+                                            entry->committed_order.push_back(request_key);
+                                            while (entry->committed_order.size() > ppp::app::multipath::MaxControlWindow) {
+                                                const ppp::string oldest = std::move(entry->committed_order.front());
+                                                entry->committed_order.pop_front();
+                                                auto binding = entry->committed_candidate_bindings.find(oldest);
+                                                if (binding != entry->committed_candidate_bindings.end()) {
+                                                    OPENSSL_cleanse(binding->second.data(), binding->second.size());
+                                                    entry->committed_candidate_bindings.erase(binding);
+                                                }
+                                                entry->committed_requests.erase(oldest);
                                             }
-                                            entry->committed_requests.erase(oldest);
-                                        }
-                                        if (entry->control.LastReceived() == 0 &&
-                                            entry->control.LastOperationAllocated() == 0) {
-                                            entry->control.Reset(committed.generation);
                                         }
                                         result.response.generation = committed.generation;
                                     }
@@ -2671,51 +2701,57 @@ namespace ppp {
                         return outcome.accepted;
                     };
 
-                    JoinResponse join_response;
-                    bool phase_ok = run_join_phase(reserve_request, JoinPhase::Reserve,
-                        join_response, nullptr, nullptr);
-                    std::vector<std::uint8_t> response_payload;
-                    if (!EncodeJoinResponse(join_response, response_payload) ||
-                        !write_record(RecordType::JoinResponse, response_payload) || !phase_ok) {
-                        return STATUS_ERROR;
-                    }
-
-                    JoinRequest confirm_request;
-                    std::uint8_t type = 0;
-                    std::vector<std::uint8_t> payload;
-                    if (!read_record(type, payload) || type != static_cast<std::uint8_t>(RecordType::JoinRequest) ||
-                        !DecodeJoinRequest(payload.data(), payload.size(), confirm_request)) {
-                        ClearSensitivePayload(payload);
-                        return STATUS_ERROR;
-                    }
-                    ClearSensitivePayload(payload);
-                    JoinResponse confirm_response;
-                    phase_ok = run_join_phase(confirm_request, JoinPhase::Confirm,
-                        confirm_response, nullptr, nullptr);
-                    response_payload.clear();
-                    if (!EncodeJoinResponse(confirm_response, response_payload) ||
-                        !write_record(RecordType::JoinResponse, response_payload) || !phase_ok) {
-                        return STATUS_ERROR;
-                    }
-
                     JoinRequest commit_request;
-                    if (!read_record(type, payload) || type != static_cast<std::uint8_t>(RecordType::JoinRequest) ||
-                        !DecodeJoinRequest(payload.data(), payload.size(), commit_request)) {
-                        ClearSensitivePayload(payload);
-                        return STATUS_ERROR;
+                    std::vector<std::uint8_t> response_payload;
+                    if (fast_resume) {
+                        commit_request = std::move(first_request);
                     }
-                    ClearSensitivePayload(payload);
+                    else {
+                        JoinResponse join_response;
+                        bool phase_ok = run_join_phase(first_request, JoinPhase::Reserve,
+                            join_response, nullptr, nullptr);
+                        if (!EncodeJoinResponse(join_response, response_payload) ||
+                            !write_record(RecordType::JoinResponse, response_payload) || !phase_ok) {
+                            return STATUS_ERROR;
+                        }
+
+                        JoinRequest confirm_request;
+                        std::uint8_t type = 0;
+                        std::vector<std::uint8_t> payload;
+                        if (!read_record(type, payload) || type != static_cast<std::uint8_t>(RecordType::JoinRequest) ||
+                            !DecodeJoinRequest(payload.data(), payload.size(), confirm_request)) {
+                            ClearSensitivePayload(payload);
+                            return STATUS_ERROR;
+                        }
+                        ClearSensitivePayload(payload);
+                        JoinResponse confirm_response;
+                        phase_ok = run_join_phase(confirm_request, JoinPhase::Confirm,
+                            confirm_response, nullptr, nullptr);
+                        response_payload.clear();
+                        if (!EncodeJoinResponse(confirm_response, response_payload) ||
+                            !write_record(RecordType::JoinResponse, response_payload) || !phase_ok) {
+                            return STATUS_ERROR;
+                        }
+
+                        if (!read_record(type, payload) || type != static_cast<std::uint8_t>(RecordType::JoinRequest) ||
+                            !DecodeJoinRequest(payload.data(), payload.size(), commit_request)) {
+                            ClearSensitivePayload(payload);
+                            return STATUS_ERROR;
+                        }
+                        ClearSensitivePayload(payload);
+                    }
                     JoinResponse commit_response;
-                    phase_ok = run_join_phase(commit_request, JoinPhase::Commit,
+                    const JoinPhase commit_phase = fast_resume ? commit_request.phase : JoinPhase::Commit;
+                    const bool phase_ok = run_join_phase(commit_request, commit_phase,
                         commit_response, &registration, &replay_control_messages);
                     if (!phase_ok || commit_response.result != JoinResult::Committed) {
                         response_payload.clear();
-                        if (EncodeJoinResponse(commit_response, response_payload))
+                        if (EncodeJoinResponse(commit_response, response_payload, with_handshake))
                             (void)write_record(RecordType::JoinResponse, response_payload);
                         return STATUS_ERROR;
                     }
                     response_payload.clear();
-                    if (!EncodeJoinResponse(commit_response, response_payload) ||
+                    if (!EncodeJoinResponse(commit_response, response_payload, with_handshake) ||
                         !write_record(RecordType::JoinResponse, response_payload)) {
                         OnMultipathCarrierLeft(logical_id, registration.carrier_id,
                             registration.session_generation, registration.connection_generation);
@@ -2783,8 +2819,8 @@ namespace ppp {
                     OPENSSL_cleanse(encoded.data(), encoded.size());
                 }
 
-                bool mux = false;
-                const Int128 handshake_session_id = secured->HandshakeClient(y, mux);
+                bool mux = with_handshake;
+                const Int128 handshake_session_id = with_handshake ? logical_id : secured->HandshakeClient(y, mux);
                 if (handshake_session_id == 0 || handshake_session_id != logical_id) {
                     OnMultipathCarrierLeft(logical_id, carrier_id, joined_generation,
                         connection_generation);

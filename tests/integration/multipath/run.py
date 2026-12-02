@@ -3081,8 +3081,8 @@ def _runtime_event_evidence(output: Path, label: str) -> dict[str, bool]:
 
 
 def production_fault_matrix(args: argparse.Namespace) -> int:
-    if args.outage_ms <= 0 or args.grace_ms <= 0 or args.stream_seconds <= 0 or args.timeout <= 0:
-        raise HarnessError("outage, grace, stream duration, and timeout must be positive")
+    if min(args.outage_ms, args.grace_ms, args.stream_seconds, args.timeout, args.repeats) <= 0:
+        raise HarnessError("outage, grace, stream duration, timeout, and repeats must be positive")
     if (args.fault_lead_ms <= 0 or args.minimum_path_bytes <= 0 or args.startup_timeout <= 0 or
             args.startup_wait < 0):
         raise HarnessError("fault lead, minimum path bytes, and startup timing must be valid")
@@ -3243,11 +3243,14 @@ def production_fault_matrix(args: argparse.Namespace) -> int:
                     terminate_process_group(fresh_workload)
                     children.remove(fresh_workload)
 
-        def run_case(name: str, fault_ids: list[str], outage_ms: int, expect_recovery: bool) -> dict:
+        def run_case(name: str, scenario: str, fault_ids: list[str], outage_ms: int, expect_recovery: bool) -> dict:
             session = start_session(name)
             workload_result = output / f"{name}-workload.json"
             ready_file = output / f"{name}-ready"
             ready_file.unlink(missing_ok=True)
+            reset_marker = output / f"{name}-reset-monotonic-ns"
+            reset_marker.unlink(missing_ok=True)
+            timing_args = ["--reset-marker", str(reset_marker)] if expect_recovery else []
             workload_seconds = max(args.stream_seconds,
                                    args.grace_ms / 1000 + outage_ms / 1000 + 5) if not expect_recovery else args.stream_seconds
             io_timeout = max(20, args.grace_ms / 1000 + 5) if not expect_recovery else 20
@@ -3257,7 +3260,8 @@ def production_fault_matrix(args: argparse.Namespace) -> int:
             try:
                 workload = spawn_owned(children, ["ip", "netns", "exec", lab.names["client"], sys.executable,
                     RECOVERY_WORKLOAD, "client", BUSINESS_IP, str(echo_port), str(workload_seconds),
-                    str(workload_result), "--ready-file", str(ready_file), "--io-timeout", str(io_timeout)],
+                    str(workload_result), "--ready-file", str(ready_file), "--io-timeout", str(io_timeout),
+                    *timing_args],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 _wait_for_ready(ready_file, workload, args.startup_timeout, name)
                 counters_start = lab.path_egress_bytes()
@@ -3274,7 +3278,9 @@ def production_fault_matrix(args: argparse.Namespace) -> int:
                 counters_fault_end = lab.path_egress_bytes()
                 for path in selected:
                     apply_path_impairment(path, "reset", ack_priority=lab.ack_priority)
-                reset_at = time.monotonic()
+                reset_ns = time.monotonic_ns()
+                if expect_recovery:
+                    reset_marker.write_text(f"{reset_ns}\n")
                 try:
                     stdout, stderr = workload.communicate(timeout=args.timeout)
                 except subprocess.TimeoutExpired as exc:
@@ -3287,9 +3293,9 @@ def production_fault_matrix(args: argparse.Namespace) -> int:
                 counters_end = lab.path_egress_bytes()
                 evidence = _path_counter_evidence(counters_start, counters_fault_start,
                                                    counters_fault_end, counters_end)
-                elapsed_after_reset_ms = round((time.monotonic() - reset_at) * 1000)
+                elapsed_after_reset_ms = round((time.monotonic_ns() - reset_ns) / 1_000_000)
                 runtime_events = _runtime_event_evidence(output, name)
-                record = {"name": name, "fault_paths": fault_ids, "outage_ms": outage_ms,
+                record = {"name": name, "scenario": scenario, "fault_paths": fault_ids, "outage_ms": outage_ms,
                           "expected_recovery": expect_recovery, "workload_exit": workload.returncode,
                           "workload_stdout": stdout.strip(), "workload_stderr": stderr.strip(),
                           "fault_started_at_ms": fault_started_at_ms, "fault_ended_at_ms": fault_ended_at_ms,
@@ -3297,9 +3303,9 @@ def production_fault_matrix(args: argparse.Namespace) -> int:
                           "reset_to_workload_exit_ms": elapsed_after_reset_ms,
                           "candidate": {"sha256": binary_sha256}}
                 (output / f"{name}-observation.json").write_text(json.dumps(record, indent=2) + "\n")
-                if name in ("single-path-outage", "primary-path-outage") and not runtime_events["carrier_exit_isolated"]:
+                if scenario in ("single-path-outage", "primary-path-outage") and not runtime_events["carrier_exit_isolated"]:
                     raise HarnessError(f"{name} did not log an isolated carrier exit")
-                if name in ("all-short-outage", "all-grace-expired") and not runtime_events["resume_window"]:
+                if scenario in ("all-short-outage", "all-grace-expired") and not runtime_events["resume_window"]:
                     raise HarnessError(f"{name} did not log the bounded resume window")
                 _require_path_counter_evidence(evidence, set(fault_ids), args.minimum_path_bytes,
                                                 expect_recovery=expect_recovery)
@@ -3307,6 +3313,10 @@ def production_fault_matrix(args: argparse.Namespace) -> int:
                     if workload.returncode:
                         raise HarnessError(f"{name} application stream failed after path recovery: {stderr.strip()}")
                     record["workload"] = _validate_recovery_result(workload_result, name)
+                    first_receive_ns = record["workload"].get("first_verified_receive_after_reset_ns")
+                    if type(first_receive_ns) is not int or first_receive_ns < reset_ns:
+                        raise HarnessError(f"{name} reported no verified application bytes after restoring the paths")
+                    record["reset_to_first_verified_receive_ms"] = (first_receive_ns - reset_ns) / 1_000_000
                     carrier_bytes = sum(item["total_bytes"] for item in evidence.values())
                     verified_bytes = record["workload"]["sent_bytes"] + record["workload"]["received_bytes"]
                     if carrier_bytes < verified_bytes:
@@ -3352,20 +3362,30 @@ def production_fault_matrix(args: argparse.Namespace) -> int:
             "all-short-outage": (all_ids, args.outage_ms, True),
             "all-grace-expired": (all_ids, max(args.outage_ms, args.grace_ms + 2000), False),
         }
-        for name in args.cases:
-            fault_ids, outage_ms, expect_recovery = case_specs[name]
-            try:
-                case = run_case(name, fault_ids, outage_ms, expect_recovery)
-            except Exception as exc:
-                failure = {"kind": "production-multipath-fault-case", "name": name,
-                           "fault_paths": fault_ids, "outage_ms": outage_ms, "passed": False,
-                           "error": str(exc), "candidate": {"sha256": binary_sha256}}
-                (output / f"{name}.json").write_text(json.dumps(failure, indent=2) + "\n")
-                raise
-            cases.append(case)
-            (output / f"{name}.json").write_text(json.dumps(case, indent=2) + "\n")
+        recovery_latency = {}
+        for scenario in dict.fromkeys(args.cases):
+            fault_ids, outage_ms, expect_recovery = case_specs[scenario]
+            samples = []
+            for repeat in range(1, args.repeats + 1):
+                name = scenario if repeat == 1 else f"{scenario}-repeat-{repeat}"
+                try:
+                    case = run_case(name, scenario, fault_ids, outage_ms, expect_recovery)
+                except Exception as exc:
+                    failure = {"kind": "production-multipath-fault-case", "name": name,
+                               "scenario": scenario, "fault_paths": fault_ids, "outage_ms": outage_ms,
+                               "passed": False, "error": str(exc), "candidate": {"sha256": binary_sha256}}
+                    (output / f"{name}.json").write_text(json.dumps(failure, indent=2) + "\n")
+                    raise
+                cases.append(case)
+                (output / f"{name}.json").write_text(json.dumps(case, indent=2) + "\n")
+                if expect_recovery:
+                    samples.append(case["reset_to_first_verified_receive_ms"])
+            if samples:
+                recovery_latency[scenario] = {"count": len(samples), "p50": _percentile(samples, .50),
+                                              "p95": _percentile(samples, .95)}
         result = {"kind": "production-multipath-fault-matrix", "profile": args.profile,
                   "cases": cases, "topology": str(topology_path),
+                  "reset_to_first_verified_receive_ms": recovery_latency,
                   "candidate": {"path": str(run_binary), "sha256": binary_sha256},
                   "evidence_note": "The workload is one non-reconnecting SOCKS TCP stream; path bytes are TBF deltas sampled after stream readiness and before cleanup.",
                   "passed": all(case["passed"] for case in cases)}
@@ -3680,6 +3700,7 @@ def main() -> int:
                             default=["single-path-outage", "primary-path-outage", "all-short-outage",
                                      "all-grace-expired"])
     matrix_parser.add_argument("--outage-ms", type=int, default=1500)
+    matrix_parser.add_argument("--repeats", type=int, default=1, help="runs per selected fault case")
     matrix_parser.add_argument("--grace-ms", type=int, default=30000)
     matrix_parser.add_argument("--stream-seconds", type=float, default=45)
     matrix_parser.add_argument("--fault-lead-ms", type=int, default=5000)

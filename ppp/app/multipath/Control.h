@@ -48,6 +48,8 @@ public:
                      const std::string& operation_id, const std::uint8_t* payload,
                      std::size_t size, ControlMessage& output) noexcept;
     bool MakeAckOnly(ControlMessage& output) const noexcept;
+    bool CanAdvanceGeneration(std::uint64_t new_generation,
+        std::uint64_t peer_committed_operation_sequence) const noexcept;
     bool AdvanceGeneration(std::uint64_t new_generation,
                            std::uint64_t peer_committed_operation_sequence,
                            std::vector<ControlMessage>& replay) noexcept;

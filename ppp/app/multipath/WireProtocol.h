@@ -13,6 +13,8 @@ namespace ppp::app::multipath::wire {
 inline constexpr std::uint8_t Version = 1;
 inline constexpr std::size_t MaxPayloadBytes = 8192;
 inline constexpr std::size_t MaxGraceMilliseconds = 30000;
+inline constexpr char FastResumeCreatePrefix[] = "create/fast-resume/";
+inline constexpr char FastResumeHandshakeCreatePrefix[] = "create/fast-resume/handshake/";
 
 enum class RecordType : std::uint8_t {
     CreateRequest = 0x10,
@@ -58,6 +60,8 @@ struct CreateResponse final {
     Secret32 credential{};
     std::uint32_t grace_ms = 0;
     bool failover = false;
+    bool fast_resume = false;
+    bool fast_resume_handshake = false;
 };
 
 struct QueryRequest final {
@@ -82,8 +86,10 @@ bool EncodeCreateResponse(const CreateResponse& value, std::vector<std::uint8_t>
 bool DecodeCreateResponse(const std::uint8_t* data, std::size_t size, CreateResponse& value) noexcept;
 bool EncodeJoinRequest(const JoinRequest& value, std::vector<std::uint8_t>& output) noexcept;
 bool DecodeJoinRequest(const std::uint8_t* data, std::size_t size, JoinRequest& value) noexcept;
-bool EncodeJoinResponse(const JoinResponse& value, std::vector<std::uint8_t>& output) noexcept;
-bool DecodeJoinResponse(const std::uint8_t* data, std::size_t size, JoinResponse& value) noexcept;
+bool EncodeJoinResponse(const JoinResponse& value, std::vector<std::uint8_t>& output,
+    bool with_handshake = false) noexcept;
+bool DecodeJoinResponse(const std::uint8_t* data, std::size_t size, JoinResponse& value,
+    bool with_handshake = false) noexcept;
 bool EncodeQueryRequest(const QueryRequest& value, std::vector<std::uint8_t>& output) noexcept;
 bool DecodeQueryRequest(const std::uint8_t* data, std::size_t size, QueryRequest& value) noexcept;
 bool EncodeQueryResponse(const QueryResponse& value, std::vector<std::uint8_t>& output) noexcept;

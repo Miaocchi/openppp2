@@ -131,6 +131,27 @@ after authenticating the Reserve reply. Both requests use the nonce from that
 reply. The responder verifies Confirm before reading Commit. The initiator
 verifies both replies before using the admitted carrier.
 
+An initiator advertises single-round-trip Resume with the `create/fast-resume/`
+request ID prefix. A supporting responder sets bit 1 in the Create response
+flags, including when returning a recovered Create result. The initiator stores
+that capability with the ticket. Tickets without the capability use Reserve,
+Confirm, and Commit.
+
+After a fresh Noise handshake, the initiator can send one FastResume Join
+request for a suspended session. The request proof includes the carrier's Noise
+exporter binding, the ticket generation, and the peer's committed operation
+sequence. The responder commits on the session owner and authenticates the new
+generation and its control watermark in the Committed reply. If the reply was
+lost and the committed carrier has disconnected, the same request ID and
+original generation allow another attempt with a fresh carrier binding.
+
+A client advertising `create/fast-resume/handshake/` can also negotiate bit 2.
+For a resumed primary carrier, its authenticated request carries the PPP mux
+and framing settings, and the Committed reply carries the server IV. Both
+peers install the normal inner PPP state during admission, saving the separate
+PPP handshake round trip. Peers acknowledging only bit 1 perform the inner
+handshake after FastResume.
+
 The adapter bounds each logical receive queue by record count and bytes. If
 the queue fills, the read pump holds only the current authenticated record
 and stops reading the carrier until the consumer makes room. This preserves

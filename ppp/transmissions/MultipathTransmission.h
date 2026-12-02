@@ -68,6 +68,10 @@ public:
     bool SetControlRecordHandler(const ControlRecordHandler& handler) noexcept;
     void ClearControlRecordHandler() noexcept;
 
+    // Used during authenticated FastResume admission, before starting the application pump.
+    Int128 MakeFastResumeClientHandshake() noexcept;
+    bool AcceptFastResumeClientHandshake(const Int128& nmux, std::uint32_t peer_kf, Int128& ivv) noexcept;
+    bool AcceptFastResumeServerHandshake(const Int128& ivv) noexcept;
     Int128 HandshakeClient(YieldContext& y, bool& mux) noexcept override;
     bool HandshakeServer(YieldContext& y, const Int128& session_id, bool mux) noexcept override;
     void Dispose() noexcept override;

@@ -28,7 +28,7 @@ private:
                    FailureClass failure = FailureClass::None) noexcept;
     void ScheduleBackoff(FailureClass failure, std::uint64_t now_ms,
                          PathTransition& transition,
-                         std::uint64_t retry_at_ms = 0) noexcept;
+                         std::optional<std::uint64_t> retry_at_ms = std::nullopt) noexcept;
 
     mutable std::mutex mutex_;
     PathControlSnapshot snapshot_;

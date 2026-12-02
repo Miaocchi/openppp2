@@ -55,7 +55,9 @@ namespace ppp::app::multipath {
         bool MarkAuthenticating(const Attempt& attempt) noexcept;
         bool MarkJoined(const Attempt& attempt, const std::shared_ptr<void>& lifetime = nullptr) noexcept;
         bool Fail(const Attempt& attempt, std::uint64_t now_ms, Failure failure) noexcept;
-        bool CarrierLost(const Attempt& attempt, std::uint64_t now_ms) noexcept;
+        // A live carrier may request one immediate redial when the last carrier drops.
+        bool CarrierLost(const Attempt& attempt, std::uint64_t now_ms,
+                         bool* retry_immediately = nullptr) noexcept;
         bool CarrierRetired(const Attempt& attempt) noexcept;
         bool IsCurrent(const Attempt& attempt) const noexcept;
         bool IsRunning() const noexcept;
@@ -99,6 +101,7 @@ namespace ppp::app::multipath {
         std::size_t active_attempts_ = 0;
         std::size_t joined_carriers_ = 0;
         std::size_t next_trial_path_ = 0;
+        std::uint64_t next_immediate_retry_ms_ = 0;
         bool running_ = false;
     };
 }

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from array import array
+from bisect import bisect_left
 import hashlib
 import json
 import socket
@@ -32,7 +34,7 @@ def chunk(index: int, size: int) -> bytes:
 
 def run_client(target_ip: str, target_port: int, duration: float, result_path: Path,
                ready_path: Path | None, chunk_bytes: int, connect_timeout: float,
-               io_timeout: float) -> int:
+               io_timeout: float, reset_marker: Path | None = None) -> int:
     started_at = wall_ms()
     sent_hash = hashlib.sha256()
     received_hash = hashlib.sha256()
@@ -42,6 +44,7 @@ def run_client(target_ip: str, target_port: int, duration: float, result_path: P
     connected_at = None
     ended_at = None
     eof = False
+    receive_times = array("Q")
     try:
         if duration <= 0 or chunk_bytes < HEADER.size or connect_timeout <= 0 or io_timeout <= 0:
             raise ValueError("duration, timeouts, and chunk size must be positive")
@@ -64,6 +67,8 @@ def run_client(target_ip: str, target_port: int, duration: float, result_path: P
                     block = stream.recv(min(65536, len(data) - len(echoed)))
                     if not block:
                         raise EOFError(f"early EOF after {received_bytes} of {sent_bytes} bytes")
+                    if reset_marker is not None:
+                        receive_times.append(time.monotonic_ns())
                     echoed.extend(block)
                 if bytes(echoed) != data:
                     raise RuntimeError(f"echo mismatch at chunk {index}")
@@ -96,6 +101,11 @@ def run_client(target_ip: str, target_port: int, duration: float, result_path: P
             "eof": eof,
             "connection_errors": connection_errors,
         }
+        if reset_marker is not None:
+            reset_ns = int(reset_marker.read_text())
+            first = bisect_left(receive_times, reset_ns)
+            result["first_verified_receive_after_reset_ns"] = (
+                receive_times[first] if first < len(receive_times) else None)
         result_path.write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, sort_keys=True))
         return 0
@@ -133,12 +143,13 @@ def main() -> int:
     parser.add_argument("duration", type=float)
     parser.add_argument("result_json", type=Path)
     parser.add_argument("--ready-file", type=Path)
+    parser.add_argument("--reset-marker", type=Path)
     parser.add_argument("--chunk-bytes", type=int, default=DEFAULT_CHUNK_BYTES)
     parser.add_argument("--connect-timeout", type=float, default=10)
     parser.add_argument("--io-timeout", type=float, default=20)
     args = parser.parse_args()
     return run_client(args.target_ip, args.target_port, args.duration, args.result_json,
-                      args.ready_file, args.chunk_bytes, args.connect_timeout, args.io_timeout)
+                      args.ready_file, args.chunk_bytes, args.connect_timeout, args.io_timeout, args.reset_marker)
 
 
 if __name__ == "__main__":

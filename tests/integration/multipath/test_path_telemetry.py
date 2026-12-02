@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run  # noqa: E402  (path bootstrap for direct execution)
+import recovery_workload
 import six_flow
 
 
@@ -26,6 +27,25 @@ PATH1 = {
     "client_ip": "10.41.0.1",
     "server_ip": "10.70.0.11",
 }
+
+
+class RecoveryTimingTest(unittest.TestCase):
+    def test_uses_first_verified_receive_after_reset_even_within_a_chunk(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.json"
+            marker = Path(directory) / "reset"
+            marker.write_text("200\n")
+            stream = MagicMock()
+            stream.__enter__.return_value = stream
+            data = recovery_workload.chunk(0, 32)
+            stream.recv.side_effect = (data[:8], data[8:16], data[16:], b"")
+            with (patch.object(recovery_workload, "connect", return_value=stream),
+                  patch.object(recovery_workload.time, "monotonic", side_effect=(0, 0, 2)),
+                  patch.object(recovery_workload.time, "monotonic_ns", side_effect=(100, 250, 300)),
+                  patch("builtins.print")):
+                self.assertEqual(recovery_workload.run_client(
+                    "127.0.0.1", 1234, 1, output, None, 32, 5, 5, marker), 0)
+            self.assertEqual(json.loads(output.read_text())["first_verified_receive_after_reset_ns"], 250)
 CLIENT_SOCKET = {
     "state": "ESTAB",
     "recv_q": "0",

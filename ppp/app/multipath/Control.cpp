@@ -61,13 +61,19 @@ bool ReliableControlState::MakeAckOnly(ControlMessage& output) const noexcept {
     return true;
 }
 
+bool ReliableControlState::CanAdvanceGeneration(std::uint64_t new_generation,
+    std::uint64_t peer_committed_operation_sequence) const noexcept {
+    return new_generation > session_generation_ &&
+        peer_committed_operation_sequence >= peer_operation_acknowledged_ &&
+        peer_committed_operation_sequence <= last_operation_allocated_ &&
+        pending_commit_.empty() &&
+        receive_operation_received_ == receive_operation_committed_;
+}
+
 bool ReliableControlState::AdvanceGeneration(std::uint64_t new_generation,
     std::uint64_t peer_committed_operation_sequence,
     std::vector<ControlMessage>& replay) noexcept {
-    if (new_generation <= session_generation_ || peer_committed_operation_sequence < peer_operation_acknowledged_ ||
-        peer_committed_operation_sequence > last_operation_allocated_ ||
-        !pending_commit_.empty() ||
-        receive_operation_received_ != receive_operation_committed_) return false;
+    if (!CanAdvanceGeneration(new_generation, peer_committed_operation_sequence)) return false;
 
     std::map<std::uint64_t, ControlMessage> next_outbound;
     std::map<std::uint64_t, std::uint64_t> next_operations;

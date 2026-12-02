@@ -1994,6 +1994,90 @@ namespace ppp {
                 });
         }
 
+        Int128 ITransmission::MakeInnerHandshakeNmux(bool mux) noexcept {
+            const uint64_t low = (static_cast<uint64_t>(RandomNext()) << 32) |
+                static_cast<uint32_t>(RandomNext());
+            const uint64_t high = Transmission_Handshake_FlagCanary(configuration_);
+            return TransportAuthHandshakeCapabilityCodec::EncodeClientNmux(
+                MAKE_OWORD(low, high), mux, configuration_->client.transport_auth.enabled);
+        }
+
+        Int128 ITransmission::MakeInnerHandshakeIvv() noexcept {
+            const Int128 ivv = ppp::auxiliary::StringAuxiliary::GuidStringToInt128(GuidGenerate());
+            return TransportAuthHandshakeCapabilityCodec::EncodeServerIvv(
+                ivv, configuration_->server.transport_auth.enabled && !IsServerLoopbackIngress());
+        }
+
+        bool ITransmission::ValidateInnerHandshakeFlags(const Int128& nmux, bool require_canary) noexcept {
+            // Legacy clients send random high bits. FastResume requires the canary.
+            uint64_t nmux_high = static_cast<uint64_t>(nmux >> 64);
+            constexpr uint64_t kMagicMask  = 0x0000FFFFFFFFFFFFULL;
+            constexpr uint64_t kMagicValue = 0xC0DEC0DEC0DEULL;
+            if (require_canary || (nmux_high & kMagicMask) == kMagicValue) {
+                uint64_t local = Transmission_Handshake_FlagCanary(configuration_);
+                if (nmux_high != local) {
+                    const char* kind =
+                        ((local & kMagicMask) == kMagicValue)
+                            ? "flag bits differ"
+                            : "local canary malformed";
+
+                    ppp::telemetry::Count("transmission.handshake.flag_mismatch", 1);
+                    ppp::telemetry::Log(
+                        Level::kInfo, "transmission",
+                        "obfuscation flag mismatch detected (%s): local=0x%016llx peer=0x%016llx "
+                        "local_flags=[masked=%d plaintext=%d delta-encode=%d shuffle-data=%d kf=%d]",
+                        kind,
+                        static_cast<unsigned long long>(local),
+                        static_cast<unsigned long long>(nmux_high),
+                        configuration_->key.masked       ? 1 : 0,
+                        configuration_->key.plaintext    ? 1 : 0,
+                        configuration_->key.delta_encode ? 1 : 0,
+                        configuration_->key.shuffle_data ? 1 : 0,
+                        configuration_->key.kf);
+
+                    ppp::diagnostics::SetLastErrorCode(
+                        ppp::diagnostics::ErrorCode::ObfuscationFlagsMismatch);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        bool ITransmission::CompleteInnerHandshake(const Int128& ivv,
+            bool peer_supports_transport_auth_v1, bool peer_enables_transport_auth_v1) noexcept {
+            CiphertextPtr current_protocol = std::atomic_load(&protocol_);
+            CiphertextPtr current_transport = std::atomic_load(&transport_);
+            if (NULLPTR != current_protocol && NULLPTR != current_transport) {
+                ppp::string ivv_str = stl::to_string<ppp::string>(ivv, 32);
+                if (ivv > 0) {
+                    ivv_str = "+" + ivv_str;
+                }
+
+                if (ppp::configurations::extensions::IsHaveCiphertext(configuration_.get())) {
+                    CiphertextPtr next_protocol = make_shared_object<Ciphertext>(configuration_->key.protocol,
+                        configuration_->key.protocol_key + ivv_str);
+                    CiphertextPtr next_transport = make_shared_object<Ciphertext>(configuration_->key.transport,
+                        configuration_->key.transport_key + ivv_str);
+                    if (NULLPTR == next_protocol || NULLPTR == next_transport) {
+                        ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::MemoryAllocationFailed);
+                        return false;
+                    }
+
+                    std::atomic_store(&protocol_, next_protocol);
+                    std::atomic_store(&transport_, next_transport);
+                }
+            }
+
+            peer_supports_transport_auth_v1_.store(
+                peer_supports_transport_auth_v1, std::memory_order_release);
+            peer_enables_transport_auth_v1_.store(
+                peer_supports_transport_auth_v1 && peer_enables_transport_auth_v1,
+                std::memory_order_release);
+            handshaked_.store(true, std::memory_order_release);
+            return true;
+        }
+
         /**
          * @brief Runs client-side handshake state machine and negotiates mux mode.
          */
@@ -2005,10 +2089,7 @@ namespace ppp {
 
             Int128 sid = Transmission_Handshake_SessionId(configuration_, this, y);
             if (sid) {
-                Int128 ivv = ppp::auxiliary::StringAuxiliary::GuidStringToInt128(GuidGenerate());
-                ivv = TransportAuthHandshakeCapabilityCodec::EncodeServerIvv(
-                    ivv, configuration_->server.transport_auth.enabled &&
-                        !IsServerLoopbackIngress());
+                Int128 ivv = MakeInnerHandshakeIvv();
                 if (!Transmission_Handshake_SessionId(configuration_, this, y, ivv)) {
                     return 0;
                 }
@@ -2034,66 +2115,9 @@ namespace ppp {
                     // giving clear diagnostics when two new-version peers have
                     // mismatched key.masked / key.plaintext / key.delta-encode
                     // / key.shuffle-data / key.kf.
-                    uint64_t nmux_high = static_cast<uint64_t>(nmux >> 64);
-                    constexpr uint64_t kMagicMask  = 0x0000FFFFFFFFFFFFULL;
-                    constexpr uint64_t kMagicValue = 0xC0DEC0DEC0DEULL;
-                    if ((nmux_high & kMagicMask) == kMagicValue) {
-                        uint64_t local = Transmission_Handshake_FlagCanary(configuration_);
-                        if (nmux_high != local) {
-                            const char* kind =
-                                ((local & kMagicMask) == kMagicValue)
-                                    ? "flag bits differ"
-                                    : "local canary malformed";
-
-                            ppp::telemetry::Count("transmission.handshake.flag_mismatch", 1);
-                            ppp::telemetry::Log(
-                                Level::kInfo, "transmission",
-                                "obfuscation flag mismatch detected (%s): local=0x%016llx peer=0x%016llx "
-                                "local_flags=[masked=%d plaintext=%d delta-encode=%d shuffle-data=%d kf=%d]",
-                                kind,
-                                static_cast<unsigned long long>(local),
-                                static_cast<unsigned long long>(nmux_high),
-                                configuration_->key.masked       ? 1 : 0,
-                                configuration_->key.plaintext    ? 1 : 0,
-                                configuration_->key.delta_encode ? 1 : 0,
-                                configuration_->key.shuffle_data ? 1 : 0,
-                                configuration_->key.kf);
-
-                            ppp::diagnostics::SetLastErrorCode(
-                                ppp::diagnostics::ErrorCode::ObfuscationFlagsMismatch);
-                            return 0;
-                        }
-                    }
-
-                    CiphertextPtr current_protocol = std::atomic_load(&protocol_);
-                    CiphertextPtr current_transport = std::atomic_load(&transport_);
-                    if (NULLPTR != current_protocol && NULLPTR != current_transport) {
-                        ppp::string ivv_str = stl::to_string<ppp::string>(ivv, 32);
-                        if (ivv > 0) {
-                            ivv_str = "+" + ivv_str;
-                        }
-
-                        if (ppp::configurations::extensions::IsHaveCiphertext(configuration_.get())) {
-                            CiphertextPtr next_protocol = make_shared_object<Ciphertext>(configuration_->key.protocol,
-                                configuration_->key.protocol_key + ivv_str);
-                            CiphertextPtr next_transport = make_shared_object<Ciphertext>(configuration_->key.transport,
-                                configuration_->key.transport_key + ivv_str);
-                            if (NULLPTR == next_protocol || NULLPTR == next_transport) {
-                                ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::MemoryAllocationFailed);
-                                return 0;
-                            }
-
-                            std::atomic_store(&protocol_, next_protocol);
-                            std::atomic_store(&transport_, next_transport);
-                        }
-                    }
-
-                    peer_supports_transport_auth_v1_.store(
-                        peer_supports_transport_auth_v1, std::memory_order_release);
-                    peer_enables_transport_auth_v1_.store(
-                        peer_supports_transport_auth_v1 && peer_enables_transport_auth_v1,
-                        std::memory_order_release);
-                    handshaked_.store(true, std::memory_order_release);
+                    if (!ValidateInnerHandshakeFlags(nmux, false) ||
+                        !CompleteInnerHandshake(ivv, peer_supports_transport_auth_v1,
+                            peer_enables_transport_auth_v1)) return 0;
                     return sid;
                 }
             }
@@ -2113,22 +2137,7 @@ namespace ppp {
                 return false;
             }
             
-            uint64_t nmux_low = (static_cast<uint64_t>(RandomNext()) << 32) |
-                                static_cast<uint32_t>(RandomNext());
-            // Advertise the post-handshake obfuscation-flag canary in nmux high
-            // 64 bits so the peer server application (if it is a new version)
-            // can reject mismatched key.masked / key.plaintext /
-            // key.delta-encode / key.shuffle-data / key.kf with a clear error
-            // code.  Old server applications ignore this region, so the change
-            // is fully backward compatible.  This replaces the previous approach
-            // of running an extra Transmission_Handshake_VerifyFlags exchange,
-            // which consumed the first post-handshake data packet of legacy
-            // clients and therefore broke interop with them.
-            uint64_t nmux_high = Transmission_Handshake_FlagCanary(configuration_);
-            Int128 nmux = MAKE_OWORD(nmux_low, nmux_high);
-            nmux = TransportAuthHandshakeCapabilityCodec::EncodeClientNmux(
-                nmux, mux, configuration_->client.transport_auth.enabled);
-
+            Int128 nmux = MakeInnerHandshakeNmux(mux);
             if (!Transmission_Handshake_SessionId(configuration_, this, y, nmux)) {
                 return false;
             }
@@ -2141,39 +2150,8 @@ namespace ppp {
                     peer_supports_transport_auth_v1,
                     peer_enables_transport_auth_v1);
 
-                CiphertextPtr current_protocol = std::atomic_load(&protocol_);
-                CiphertextPtr current_transport = std::atomic_load(&transport_);
-                if (NULLPTR != current_protocol && NULLPTR != current_transport) {
-                    ppp::string ivv_str = stl::to_string<ppp::string>(ivv, 32);
-                    if (ivv > 0) {
-                        ivv_str = "+" + ivv_str;
-                    }
-
-                    if (ppp::configurations::extensions::IsHaveCiphertext(configuration_.get())) {
-                        CiphertextPtr next_protocol = make_shared_object<Ciphertext>(configuration_->key.protocol,
-                            configuration_->key.protocol_key + ivv_str);
-                        CiphertextPtr next_transport = make_shared_object<Ciphertext>(configuration_->key.transport,
-                            configuration_->key.transport_key + ivv_str);
-                        if (NULLPTR == next_protocol || NULLPTR == next_transport) {
-                            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::MemoryAllocationFailed);
-                            return false;
-                        }
-
-                        std::atomic_store(&protocol_, next_protocol);
-                        std::atomic_store(&transport_, next_transport);
-                    }
-                }
-
-                peer_supports_transport_auth_v1_.store(
-                    peer_supports_transport_auth_v1, std::memory_order_release);
-                peer_enables_transport_auth_v1_.store(
-                    peer_supports_transport_auth_v1 && peer_enables_transport_auth_v1,
-                    std::memory_order_release);
-                handshaked_.store(true, std::memory_order_release);
-                // Obfuscation-flag verification is intentionally performed by
-                // the peer server application in InternalHandshakeClient, where
-                // the high 64-bit nmux canary is received. No extra exchange is
-                // added here because it would consume legacy application data.
+                return CompleteInnerHandshake(ivv, peer_supports_transport_auth_v1,
+                    peer_enables_transport_auth_v1);
             }
             return handshaked_.load(std::memory_order_acquire);
         }

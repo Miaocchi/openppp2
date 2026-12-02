@@ -644,6 +644,35 @@ bool MultipathTransmission::DispatchControlRecord(std::uint8_t type,
     catch (...) { return false; }
 }
 
+Int128 MultipathTransmission::MakeFastResumeClientHandshake() noexcept {
+    if (role_ != SecureRole::NetworkClientInitiator || disposed_ || IsHandshakeComplete() ||
+        application_io_started_ || !IsSecureReady()) return 0;
+    return MakeInnerHandshakeNmux(true);
+}
+
+bool MultipathTransmission::AcceptFastResumeClientHandshake(const Int128& nmux, std::uint32_t peer_kf,
+    Int128& ivv) noexcept {
+    if (role_ != SecureRole::NetworkServerResponder || disposed_ || IsHandshakeComplete() ||
+        application_io_started_ || !IsSecureReady() || (nmux & 1) == 0) return false;
+    bool supports = false, enabled = false;
+    if (!TransportAuthHandshakeCapabilityCodec::DecodeClientNmux(nmux, supports, enabled) ||
+        !ValidateInnerHandshakeFlags(nmux, true)) return false;
+    if (peer_kf != static_cast<std::uint32_t>(GetConfiguration()->key.kf)) {
+        ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::ObfuscationFlagsMismatch);
+        return false;
+    }
+    ivv = MakeInnerHandshakeIvv();
+    return ivv != 0 && CompleteInnerHandshake(ivv, supports, enabled);
+}
+
+bool MultipathTransmission::AcceptFastResumeServerHandshake(const Int128& ivv) noexcept {
+    if (role_ != SecureRole::NetworkClientInitiator || disposed_ || IsHandshakeComplete() ||
+        application_io_started_ || !IsSecureReady() || ivv == 0) return false;
+    bool supports = false, enabled = false;
+    return TransportAuthHandshakeCapabilityCodec::DecodeServerIvv(ivv, supports, enabled) &&
+        CompleteInnerHandshake(ivv, supports, enabled);
+}
+
 Int128 MultipathTransmission::HandshakeClient(YieldContext& y, bool& mux) noexcept {
     if (!StartSecureServer(y)) return 0;
     if (!BeginApplicationIO()) return 0;

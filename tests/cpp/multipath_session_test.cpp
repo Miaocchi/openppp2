@@ -95,6 +95,93 @@ BOOST_AUTO_TEST_CASE(create_generates_ticket_and_clamps_grace_without_exposing_s
     BOOST_TEST(!session.Create("", ticket.client_session_id, T(10), 1s, ticket));
 }
 
+BOOST_AUTO_TEST_CASE(fast_resume_commits_once_and_retries_a_lost_reply_on_a_fresh_carrier) {
+    mp::SessionState session;
+    const auto ticket = Create(session, T(0));
+    mp::JoinCoordinator joins;
+    auto request = MakeRequest(ticket, mp::JoinOperation::Resume, "resume/fast/1", "carrier-a", 3);
+    request.phase = mp::JoinPhase::FastResume;
+    request.peer_committed_operation_sequence = 3;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), request, request.proof));
+    BOOST_REQUIRE(session.OnCarrierJoined("original", ticket.generation, 1, T(1)));
+    BOOST_REQUIRE(session.OnCarrierLeft("original", ticket.generation, 1, T(2)));
+
+    mp::JoinResponse response;
+    auto commit = [&](const mp::JoinRequest& candidate, std::uint64_t connection, mp::TimePoint now) {
+        return joins.CommitFastResume(session, candidate, connection, now, response, 5, 2, 4);
+    };
+    auto invalid = request;
+    invalid.candidate_binding[0] ^= 1;
+    BOOST_CHECK(commit(invalid, 2, T(3)) == mp::JoinResult::Rejected);
+    invalid = request;
+    invalid.peer_committed_operation_sequence = 1;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), invalid, invalid.proof));
+    BOOST_CHECK(commit(invalid, 2, T(3)) == mp::JoinResult::Rejected);
+    BOOST_TEST(session.Snapshot().generation == 1u);
+    BOOST_CHECK(session.Snapshot().status == mp::SessionStatus::Suspended);
+
+    BOOST_REQUIRE(commit(request, 2, T(3)) == mp::JoinResult::Committed);
+    BOOST_TEST(response.generation == 2u);
+    BOOST_TEST(response.server_committed_operation_sequence == 5u);
+    BOOST_CHECK(mp::VerifyJoinResponseProof(ticket.credential.Value(), request, 5, response.proof, 2));
+    BOOST_CHECK(!mp::VerifyJoinResponseProof(ticket.credential.Value(), request, 5, response.proof, 3));
+    BOOST_CHECK(commit(request, 3, T(4)) == mp::JoinResult::Rejected);
+    BOOST_TEST(session.Snapshot().carrier_count == 1u);
+    BOOST_REQUIRE(session.OnCarrierLeft("carrier-a", 2, 2, T(5)));
+
+    auto retry = MakeRequest(ticket, mp::JoinOperation::Resume, "resume/fast/1", "carrier-b", 9);
+    retry.phase = mp::JoinPhase::FastResume;
+    retry.peer_committed_operation_sequence = 3;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), retry, retry.proof));
+    auto unrelated = retry;
+    unrelated.request_id = "unrelated";
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), unrelated, unrelated.proof));
+    BOOST_CHECK(commit(unrelated, 3, T(6)) == mp::JoinResult::Rejected);
+    BOOST_REQUIRE(commit(retry, 3, T(6)) == mp::JoinResult::Committed);
+    BOOST_TEST(response.generation == 3u);
+    BOOST_TEST(session.Snapshot().carrier_count == 1u);
+    BOOST_CHECK(mp::VerifyJoinResponseProof(ticket.credential.Value(), retry, 5, response.proof, 3));
+    BOOST_CHECK(!mp::VerifyJoinResponseProof(ticket.credential.Value(), request, 5, response.proof, 3));
+    BOOST_TEST(joins.PendingCount() == 0u);
+
+    BOOST_REQUIRE(session.OnCarrierLeft("carrier-b", 3, 3, T(7)));
+    BOOST_CHECK(commit(retry, 4, T(30007)) == mp::JoinResult::Rejected);
+    BOOST_CHECK(session.Snapshot().status == mp::SessionStatus::Expired);
+}
+
+BOOST_AUTO_TEST_CASE(fast_resume_inner_handshake_fields_are_covered_by_both_proofs) {
+    mp::SessionState session;
+    const auto ticket = Create(session, T(0));
+    mp::JoinCoordinator joins;
+    BOOST_REQUIRE(session.OnCarrierJoined("original", ticket.generation, 1, T(1)));
+    BOOST_REQUIRE(session.OnCarrierLeft("original", ticket.generation, 1, T(2)));
+
+    auto request = MakeRequest(ticket, mp::JoinOperation::Resume, "resume/fast/1", "carrier-a", 3);
+    request.phase = mp::JoinPhase::FastResumeHandshake;
+    request.client_handshake.front() = 7;
+    request.client_handshake_kf = 0x12345678;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), request, request.proof));
+    mp::SessionId ivv{};
+    ivv.front() = 8;
+
+    mp::JoinResponse response;
+    auto altered = request;
+    altered.client_handshake.front() ^= 1;
+    BOOST_CHECK(joins.CommitFastResume(session, altered, 2, T(3), response, 0, 0, 0, ivv) ==
+        mp::JoinResult::Rejected);
+    altered = request;
+    altered.client_handshake_kf ^= 1;
+    BOOST_CHECK(joins.CommitFastResume(session, altered, 2, T(3), response, 0, 0, 0, ivv) ==
+        mp::JoinResult::Rejected);
+    BOOST_TEST(session.Snapshot().generation == 1u);
+    BOOST_REQUIRE(joins.CommitFastResume(session, request, 2, T(3), response, 0, 0, 0, ivv) ==
+        mp::JoinResult::Committed);
+    BOOST_CHECK(response.server_handshake == ivv);
+    BOOST_CHECK(mp::VerifyJoinResponseProof(ticket.credential.Value(), request, 0, response.proof, 2, ivv));
+    ivv.front() ^= 1;
+    BOOST_CHECK(!mp::VerifyJoinResponseProof(ticket.credential.Value(), request, 0, response.proof, 2, ivv));
+}
+
 BOOST_AUTO_TEST_CASE(join_reserve_confirm_commit_and_lost_final_ack_are_idempotent) {
     mp::SessionState session;
     auto ticket = Create(session, T(0));
@@ -469,11 +556,15 @@ BOOST_AUTO_TEST_CASE(control_resume_reconciles_both_directions_after_lost_acks) 
 
     std::vector<mp::ControlMessage> left_replay;
     std::vector<mp::ControlMessage> right_replay;
-    BOOST_REQUIRE(left.AdvanceGeneration(21, right.ReceiveOperationCommitted(), left_replay));
+    // The server committed the first Resume but the client lost its reply.
     BOOST_REQUIRE(right.AdvanceGeneration(21, left.ReceiveOperationCommitted(), right_replay));
+    BOOST_TEST(left.SnapshotGeneration() == 20u);
+    BOOST_REQUIRE(right_replay.size() == 1u);
+    BOOST_REQUIRE(left.AdvanceGeneration(22, right.ReceiveOperationCommitted(), left_replay));
+    BOOST_REQUIRE(right.AdvanceGeneration(22, left.ReceiveOperationCommitted(), right_replay));
     BOOST_REQUIRE(left_replay.size() == 1u);
     BOOST_REQUIRE(right_replay.size() == 1u);
-    BOOST_TEST(left_replay[0].session_generation == 21u);
+    BOOST_TEST(left_replay[0].session_generation == 22u);
     BOOST_TEST(left_replay[0].sequence == 1u);
     BOOST_TEST(left_replay[0].operation_sequence == 2u);
     BOOST_TEST(right_replay[0].operation_sequence == 2u);
@@ -491,10 +582,10 @@ BOOST_AUTO_TEST_CASE(control_resume_reconciles_both_directions_after_lost_acks) 
     BOOST_TEST(right.ReceiveOperationCommitted() == 2u);
 
     mp::ControlMessage impossible;
-    BOOST_TEST(!left.AdvanceGeneration(22, 99, left_replay));
-    BOOST_TEST(left.SnapshotGeneration() == 21u);
-    BOOST_TEST(!left.MakeMessage(21, 1, "left-1", body, sizeof(body), impossible));
-    BOOST_REQUIRE(left.MakeMessage(21, 3, "left-3", body, sizeof(body), impossible));
+    BOOST_TEST(!left.AdvanceGeneration(23, 99, left_replay));
+    BOOST_TEST(left.SnapshotGeneration() == 22u);
+    BOOST_TEST(!left.MakeMessage(22, 1, "left-1", body, sizeof(body), impossible));
+    BOOST_REQUIRE(left.MakeMessage(22, 3, "left-3", body, sizeof(body), impossible));
     BOOST_TEST(impossible.sequence == 2u);
 }
 

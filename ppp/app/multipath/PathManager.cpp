@@ -50,6 +50,7 @@ namespace ppp::app::multipath {
         active_attempts_ = 0;
         joined_carriers_ = 0;
         next_trial_path_ = 0;
+        next_immediate_retry_ms_ = 0;
         running_ = !slots_.empty();
         return running_;
     }
@@ -260,8 +261,10 @@ namespace ppp::app::multipath {
         return true;
     }
 
-    bool PathManager::CarrierLost(const Attempt& attempt, std::uint64_t now_ms) noexcept {
+    bool PathManager::CarrierLost(const Attempt& attempt, std::uint64_t now_ms,
+                                  bool* retry_immediately) noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (retry_immediately) *retry_immediately = false;
         if (!IsCurrentLocked(attempt)) return false;
         Slot& slot = slots_[attempt.slot];
         if (!slot.control || slot.lifetime == nullptr) return false;
@@ -270,7 +273,9 @@ namespace ppp::app::multipath {
         const std::uint32_t previous_retry_round = slot.retry_round;
         ++slot.snapshot.failures;
         ++slot.retry_round;
-        const std::uint64_t retry_at_ms = now_ms + ComputeRetryDelay(slot, Failure::Network);
+        const bool expedite = retry_immediately && joined_carriers_ == 1 && active_attempts_ == 0 &&
+            now_ms >= next_immediate_retry_ms_;
+        const std::uint64_t retry_at_ms = expedite ? now_ms : now_ms + ComputeRetryDelay(slot, Failure::Network);
         PathTransition transition;
         if (!ApplyControlEvent(slot, PathEvent::CarrierLost, now_ms, control.generation,
                 transition, FailureData{FailureClass::Network, retry_at_ms}) ||
@@ -284,6 +289,10 @@ namespace ppp::app::multipath {
         }
         slot.lifetime.reset();
         ProjectSlot(slot);
+        if (expedite && slot.snapshot.state == State::Backoff) {
+            next_immediate_retry_ms_ = now_ms + 1000;
+            *retry_immediately = true;
+        }
         return true;
     }
 
