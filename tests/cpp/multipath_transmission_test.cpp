@@ -72,9 +72,11 @@ ppp::cryptography::noise::MultipathHandshakeParameters TestParameters() {
 // prefix in the otherwise opaque admission request.  The prefix is only a
 // capability marker: the admission payload stays a single opaque identifier for
 // proof and lookup purposes.
-std::vector<std::uint8_t> AdmissionRequest(bool supports_binary_framing) {
+std::vector<std::uint8_t> AdmissionRequest(bool supports_binary_framing, bool binary_reply = false) {
+    const char* prefix = binary_reply ? MultipathTransmission::BinaryFramingReplyCarrierIdPrefix
+        : MultipathTransmission::BinaryFramingCarrierIdPrefix;
     const std::string value = supports_binary_framing
-        ? std::string(MultipathTransmission::BinaryFramingCarrierIdPrefix) + "create"
+        ? std::string(prefix) + "create"
         : std::string("create");
     return std::vector<std::uint8_t>(value.begin(), value.end());
 }
@@ -297,6 +299,13 @@ public:
         return CompleteApplicationHandshake();
     }
 
+    void EnableBinaryAdmissionReply(bool client, bool server) noexcept {
+        client_binary_reply_ = client;
+        server_binary_reply_ = server;
+    }
+
+    std::uint64_t AdmissionBytesSentByClient() const noexcept { return admission_bytes_sent_by_client_; }
+
     bool StartNoise(std::chrono::milliseconds response_delay = {}) {
         pending_.store(2);
         const bool server_spawned = ppp::coroutines::YieldContext::Spawn(nullptr, *context_, server_strand_.get(),
@@ -328,6 +337,7 @@ public:
     // create request and reads the ordinary ready response, while an upgraded
     // client advertises binary framing and consumes the responder's offer.
     bool Admit() {
+        const auto bytes_before = client_statistics_->OutgoingTraffic.load();
         pending_.store(2);
         const bool server_spawned = ppp::coroutines::YieldContext::Spawn(nullptr, *context_, server_strand_.get(),
             [this](ppp::coroutines::YieldContext& y) noexcept {
@@ -336,30 +346,36 @@ public:
                 const bool read = server_secure_ && server_secure_->ReadSecureRecord(y, type, control) &&
                     type == MultipathTransmission::ControlRecord && IsAdmissionRequest(control);
                 const bool advertised = read && AdvertisesBinaryFraming(control);
-                const bool negotiate = !server_supports_binary_framing_ || !advertised ||
-                    server_secure_->NegotiateBinaryFramingServer(y);
-                server_control_ok_.store(read && negotiate &&
-                    server_secure_->WriteSecureRecord(y, MultipathTransmission::ControlRecord, "ready", 5));
+                constexpr auto& prefix = MultipathTransmission::BinaryFramingReplyCarrierIdPrefix;
+                const bool binary_reply = server_binary_reply_ && advertised && control.size() >= sizeof(prefix) - 1 &&
+                    std::equal(std::begin(prefix), std::end(prefix) - 1, control.begin());
+                const bool written = binary_reply
+                    ? server_secure_->WriteBinaryAdmissionResponse(y, MultipathTransmission::ControlRecord, "ready", 5)
+                    : read && (!server_supports_binary_framing_ || !advertised ||
+                        server_secure_->NegotiateBinaryFramingServer(y)) &&
+                        server_secure_->WriteSecureRecord(y, MultipathTransmission::ControlRecord, "ready", 5);
+                server_control_ok_.store(written);
                 pending_.fetch_sub(1);
             });
         const bool client_spawned = ppp::coroutines::YieldContext::Spawn(nullptr, *context_, client_strand_.get(),
             [this](ppp::coroutines::YieldContext& y) noexcept {
                 const std::vector<std::uint8_t> request =
-                    AdmissionRequest(client_supports_binary_framing_);
+                    AdmissionRequest(client_supports_binary_framing_, client_binary_reply_);
                 const bool write = client_secure_ && client_secure_->WriteSecureRecord(y,
                     MultipathTransmission::ControlRecord, request.data(), request.size());
                 std::uint8_t type = 0;
                 std::vector<std::uint8_t> control;
                 const bool read = client_secure_ && (client_supports_binary_framing_
-                    ? client_secure_->ReadAdmissionResponse(y, type, control)
+                    ? client_secure_->ReadAdmissionResponse(y, type, control, client_binary_reply_)
                     : client_secure_->ReadSecureRecord(y, type, control));
                 client_control_ok_.store(write && read &&
                     type == MultipathTransmission::ControlRecord &&
                     control == std::vector<std::uint8_t>{'r','e','a','d','y'});
                 pending_.fetch_sub(1);
             });
-        return server_spawned && client_spawned && WaitFor([this]() { return pending_.load() == 0; }) &&
-            server_control_ok_.load() && client_control_ok_.load();
+        if (!server_spawned || !client_spawned || !WaitFor([this]() { return pending_.load() == 0; })) return false;
+        admission_bytes_sent_by_client_ = client_statistics_->OutgoingTraffic.load() - bytes_before;
+        return server_control_ok_.load() && client_control_ok_.load();
     }
 
     bool CompleteApplicationHandshake() {
@@ -781,6 +797,9 @@ private:
     bool corrupt_noise_ = false;
     bool client_supports_binary_framing_ = true;
     bool server_supports_binary_framing_ = true;
+    bool client_binary_reply_ = false;
+    bool server_binary_reply_ = false;
+    std::uint64_t admission_bytes_sent_by_client_ = 0;
     bool plaintext_ = false;
 };
 
@@ -1769,6 +1788,29 @@ BOOST_AUTO_TEST_CASE(legacy_client_or_server_keeps_base94_and_still_round_trips)
         // Still one authenticated Noise session: no extra handshake ran.
         BOOST_TEST(pair.ExportersMatch());
     }
+}
+
+BOOST_AUTO_TEST_CASE(binary_admission_reply_skips_ack_and_interoperates_with_offer_ack_peers) {
+    TcpMultipathPair upgraded;
+    upgraded.EnableBinaryAdmissionReply(true, true);
+    BOOST_REQUIRE(upgraded.Run());
+    BOOST_TEST(upgraded.ClientTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(upgraded.ServerTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_REQUIRE(upgraded.CreateMuxPair());
+    BOOST_REQUIRE(upgraded.MuxRoundTrip(std::string(20000, 'm')));
+
+    TcpMultipathPair older_server;
+    older_server.EnableBinaryAdmissionReply(true, false);
+    BOOST_REQUIRE(older_server.Run());
+    BOOST_TEST(older_server.ClientTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(older_server.ServerTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(older_server.AdmissionBytesSentByClient() > upgraded.AdmissionBytesSentByClient());
+
+    TcpMultipathPair older_client;
+    older_client.EnableBinaryAdmissionReply(false, true);
+    BOOST_REQUIRE(older_client.Run());
+    BOOST_TEST(older_client.ClientTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(older_client.ServerTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
 }
 
 BOOST_AUTO_TEST_CASE(tcp_supporting_peers_switch_then_large_mux_record_avoids_base94) {

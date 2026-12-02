@@ -120,7 +120,13 @@ BOOST_AUTO_TEST_CASE(join_reserve_confirm_commit_and_lost_final_ack_are_idempote
     confirm.phase = mp::JoinPhase::Confirm;
     confirm.server_nonce = reserved.server_nonce;
     BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), confirm, confirm.proof));
+    auto commit = confirm;
+    commit.phase = mp::JoinPhase::Commit;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), commit, commit.proof));
+
     mp::JoinResponse response;
+    BOOST_CHECK(joins.Commit(session, commit, 12, T(3), response) == mp::JoinResult::Rejected);
+    BOOST_TEST(session.Snapshot().carrier_count == 0u);
     BOOST_CHECK(joins.Confirm(session, confirm, T(3), response) == mp::JoinResult::Accepted);
     const auto confirmed = response;
     BOOST_CHECK(joins.Confirm(session, confirm, T(3), response) == mp::JoinResult::Duplicate);
@@ -128,9 +134,6 @@ BOOST_AUTO_TEST_CASE(join_reserve_confirm_commit_and_lost_final_ack_are_idempote
     BOOST_CHECK(response.proof == confirmed.proof);
     BOOST_TEST(response.server_committed_operation_sequence == 4u);
 
-    auto commit = confirm;
-    commit.phase = mp::JoinPhase::Commit;
-    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), commit, commit.proof));
     const auto commit_retry = commit;
     BOOST_CHECK(joins.Commit(session, commit, 12, T(4), response) == mp::JoinResult::Committed);
     commit.proof = response.proof;

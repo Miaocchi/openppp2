@@ -356,9 +356,15 @@ bool MultipathTransmission::ReadSecureRecord(YieldContext& y, std::uint8_t& type
 }
 
 bool MultipathTransmission::ReadAdmissionResponse(YieldContext& y, std::uint8_t& type,
-    std::vector<std::uint8_t>& data) noexcept {
+    std::vector<std::uint8_t>& data, bool allow_binary_reply) noexcept {
     if (role_ != SecureRole::NetworkClientInitiator || !ReadSecureRecord(y, type, data)) return false;
     const bool first = !std::exchange(admission_response_seen_, true);
+    if ((type & BinaryFramingReplyFlag) != 0) {
+        if (!first || !allow_binary_reply || !carrier_ ||
+            !carrier_->EnableAuthenticatedMultipathBinaryFraming()) return false;
+        type &= ~BinaryFramingReplyFlag;
+        return true;
+    }
     if (type != BinaryFramingOffer) return type != BinaryFramingAck;
     const auto configuration = GetConfiguration();
     if (!first || !carrier_ || !configuration || configuration->key.plaintext ||
@@ -368,7 +374,18 @@ bool MultipathTransmission::ReadAdmissionResponse(YieldContext& y, std::uint8_t&
     // it before emitting its first binary record (the actual admission reply).
     return WriteSecureRecord(y, BinaryFramingAck, &BinaryFramingVersion, 1) &&
         carrier_->EnableAuthenticatedMultipathBinaryFraming() &&
-        ReadSecureRecord(y, type, data) && type != BinaryFramingOffer && type != BinaryFramingAck;
+        ReadSecureRecord(y, type, data) && (type & BinaryFramingReplyFlag) == 0 &&
+        type != BinaryFramingOffer && type != BinaryFramingAck;
+}
+
+bool MultipathTransmission::WriteBinaryAdmissionResponse(YieldContext& y, std::uint8_t type,
+    const void* data, std::size_t length) noexcept {
+    const auto configuration = GetConfiguration();
+    return role_ == SecureRole::NetworkServerResponder && configuration && !configuration->key.plaintext &&
+        carrier_ && !carrier_->IsAuthenticatedMultipathBinaryFramingEnabled() &&
+        !application_io_started_.load(std::memory_order_acquire) && (type & BinaryFramingReplyFlag) == 0 &&
+        WriteSecureRecord(y, type | BinaryFramingReplyFlag, data, length) &&
+        carrier_->EnableAuthenticatedMultipathBinaryFraming();
 }
 
 bool MultipathTransmission::NegotiateBinaryFramingServer(YieldContext& y) noexcept {

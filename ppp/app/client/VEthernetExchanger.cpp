@@ -1818,7 +1818,7 @@ namespace ppp {
                 };
                 const char* const carrier_prefix = configuration->key.plaintext
                     ? "carrier/"
-                    : ppp::transmissions::MultipathTransmission::BinaryFramingCarrierIdPrefix;
+                    : ppp::transmissions::MultipathTransmission::BinaryFramingReplyCarrierIdPrefix;
                 std::string carrier_id;
                 if (!make_id(carrier_prefix, carrier_id)) return nullptr;
 
@@ -1864,17 +1864,26 @@ namespace ppp {
                     ClearSensitivePayload(context_bytes);
                     return ok;
                 };
-                const auto exchange_record = [&secured, &path_attempt, &y](RecordType request_type,
-                    std::vector<std::uint8_t>& request, RecordType response_type,
+                const auto send_record = [&secured, &path_attempt, &y](RecordType type,
+                    std::vector<std::uint8_t>& request) noexcept {
+                    const bool ok = path_attempt->IsActive() && secured->WriteSecureRecord(y,
+                        static_cast<std::uint8_t>(type), request.data(), request.size());
+                    ClearSensitivePayload(request);
+                    return ok;
+                };
+                const auto receive_record = [&secured, &path_attempt, &y, &configuration](RecordType type,
                     std::vector<std::uint8_t>& response) noexcept {
                     std::uint8_t received_type = 0;
-                    const bool ok = path_attempt->IsActive() && secured->WriteSecureRecord(y,
-                        static_cast<std::uint8_t>(request_type), request.data(), request.size()) &&
-                        secured->ReadAdmissionResponse(y, received_type, response) &&
-                        received_type == static_cast<std::uint8_t>(response_type) && path_attempt->IsActive();
-                    ClearSensitivePayload(request);
+                    const bool ok = path_attempt->IsActive() &&
+                        secured->ReadAdmissionResponse(y, received_type, response, !configuration->key.plaintext) &&
+                        received_type == static_cast<std::uint8_t>(type) && path_attempt->IsActive();
                     if (!ok) ClearSensitivePayload(response);
                     return ok;
+                };
+                const auto exchange_record = [&send_record, &receive_record](RecordType request_type,
+                    std::vector<std::uint8_t>& request, RecordType response_type,
+                    std::vector<std::uint8_t>& response) noexcept {
+                    return send_record(request_type, request) && receive_record(response_type, response);
                 };
 
                 SessionTicket ticket;
@@ -2018,43 +2027,43 @@ namespace ppp {
                         multipath_control_state_.ReceiveOperationCommitted();
                 }
                 if (RAND_bytes(join.client_nonce.data(), static_cast<int>(join.client_nonce.size())) != 1 ||
-                    !bind_candidate(join.request_id, carrier_id, join.client_nonce, join.candidate_binding) ||
-                    !ComputeJoinProof(ticket.credential.Value(), join, join.proof)) {
+                    !bind_candidate(join.request_id, carrier_id, join.client_nonce, join.candidate_binding)) {
                     path_attempt->Complete(); raw->Dispose(); return nullptr;
                 }
-                const auto exchange_join_phase = [&exchange_record, &ticket](JoinRequest& current,
+                const auto send_join_phase = [&send_record, &ticket, &join](JoinPhase phase) noexcept {
+                    join.phase = phase;
+                    std::vector<std::uint8_t> payload;
+                    const bool ok = ComputeJoinProof(ticket.credential.Value(), join, join.proof) &&
+                        EncodeJoinRequest(join, payload) && send_record(RecordType::JoinRequest, payload);
+                    ClearSensitivePayload(payload);
+                    return ok;
+                };
+                const auto receive_join_phase = [&receive_record, &ticket, &join](JoinPhase phase,
                     JoinResponse& response) noexcept {
-                    std::vector<std::uint8_t> request_payload, response_payload;
-                    const bool ok = EncodeJoinRequest(current, request_payload) &&
-                        exchange_record(RecordType::JoinRequest, request_payload,
-                            RecordType::JoinResponse, response_payload) &&
+                    std::vector<std::uint8_t> response_payload;
+                    const bool ok = receive_record(RecordType::JoinResponse, response_payload) &&
                         DecodeJoinResponse(response_payload.data(), response_payload.size(), response);
                     ClearSensitivePayload(response_payload);
-                    if (!ok) return false;
-                    JoinRequest proof_request = current;
-                    if (current.phase == JoinPhase::Reserve) {
-                        proof_request.phase = JoinPhase::Confirm;
-                    }
+                    if (!ok || (phase != JoinPhase::Reserve && response.server_nonce != join.server_nonce)) return false;
+                    JoinRequest proof_request = join;
+                    proof_request.phase = phase == JoinPhase::Reserve ? JoinPhase::Confirm : phase;
                     proof_request.server_nonce = response.server_nonce;
                     return VerifyJoinResponseProof(ticket.credential.Value(), proof_request,
                         response.server_committed_operation_sequence, response.proof);
                 };
                 std::vector<ControlMessage> replay_controls;
                 JoinResponse join_response;
-                if (!exchange_join_phase(join, join_response) ||
+                if (!send_join_phase(JoinPhase::Reserve) || !receive_join_phase(JoinPhase::Reserve, join_response) ||
                     (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate)) {
                     path_attempt->Complete(); raw->Dispose(); return nullptr;
                 }
-                join.phase = JoinPhase::Confirm;
                 join.server_nonce = join_response.server_nonce;
-                if (!ComputeJoinProof(ticket.credential.Value(), join, join.proof) ||
-                    !exchange_join_phase(join, join_response) ||
-                    (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate)) {
-                    path_attempt->Complete(); raw->Dispose(); return nullptr;
-                }
-                join.phase = JoinPhase::Commit;
-                if (!ComputeJoinProof(ticket.credential.Value(), join, join.proof) ||
-                    !exchange_join_phase(join, join_response) || join_response.result != JoinResult::Committed) {
+                // Both proofs use the nonce from Reserve. The server verifies
+                // Confirm before reading Commit, and we still verify both replies.
+                if (!send_join_phase(JoinPhase::Confirm) || !send_join_phase(JoinPhase::Commit) ||
+                    !receive_join_phase(JoinPhase::Confirm, join_response) ||
+                    (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate) ||
+                    !receive_join_phase(JoinPhase::Commit, join_response) || join_response.result != JoinResult::Committed) {
                     path_attempt->Complete(); raw->Dispose(); return nullptr;
                 }
                 if (resume && join_response.generation > ticket.generation) {

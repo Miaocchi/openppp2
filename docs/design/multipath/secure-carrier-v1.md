@@ -103,7 +103,17 @@ in the first Create, Query, or Join (Reserve) request. The full ID remains
 part of the candidate binding. The responder verifies the binding before
 using the prefix.
 
-The responder may then send an encrypted type `0x03` offer with one payload
+When the initiator sends the `carrier/b1/reply/` prefix, an upgraded responder
+may set bit `0x80` on the encrypted type of the first admission response.
+This response carries the ordinary admission payload and is the last Base94
+record. The responder switches framing after writing it, and the initiator
+switches after authenticating it. The initiator clears the bit before
+dispatching the response. Subsequent records use binary framing in both
+directions. The initiator accepts this flag only on the first response and only
+if it opted in. A responder that understands only `carrier/b1/` recognizes the
+shared prefix and uses the offer and ACK exchange below.
+
+The responder may send an encrypted type `0x03` offer with one payload
 byte `0x01`. The initiator replies with encrypted type `0x04` and the same
 payload. The offer and ACK both still use Base94. After writing or verifying
 the ACK, respectively, the initiator and responder use binary outer framing;
@@ -115,6 +125,11 @@ unchanged.
 Without an offer in the first reply, the initiator keeps the legacy framing.
 Old peers and `key.plaintext` mode keep Base94. An unexpected or malformed
 offer or ACK during negotiation fails admission rather than reverting midstream.
+
+For Join and Resume, the initiator can send Confirm and Commit consecutively
+after authenticating the Reserve reply. Both requests use the nonce from that
+reply. The responder verifies Confirm before reading Commit. The initiator
+verifies both replies before using the admitted carrier.
 
 The adapter bounds each logical receive queue by record count and bytes. If
 the queue fills, the read pump holds only the current authenticated record

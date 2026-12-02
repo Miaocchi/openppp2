@@ -27,6 +27,7 @@ public:
     static constexpr std::uint8_t MuxRecord = 2;
     // Legacy peers treat carrier IDs as opaque; only this prefix opts into the upgrade.
     static constexpr char BinaryFramingCarrierIdPrefix[] = "carrier/b1/";
+    static constexpr char BinaryFramingReplyCarrierIdPrefix[] = "carrier/b1/reply/";
 
     MultipathTransmission(const std::shared_ptr<ITransmission>& carrier,
         SecureParameters parameters, Secret32&& psk, SecureRole role,
@@ -54,7 +55,10 @@ public:
         std::vector<std::uint8_t>& data) noexcept;
     /** Admission only, before the pump: read a legacy reply or accept a binary offer first. */
     bool ReadAdmissionResponse(YieldContext& y, std::uint8_t& type,
-        std::vector<std::uint8_t>& data) noexcept;
+        std::vector<std::uint8_t>& data, bool allow_binary_reply = false) noexcept;
+    /** Writes the initial admission reply in Base94 and switches subsequent records to binary. */
+    bool WriteBinaryAdmissionResponse(YieldContext& y, std::uint8_t type,
+        const void* data, std::size_t length) noexcept;
     /** Admission only: called by the responder after verifying the opt-in carrier ID. */
     bool NegotiateBinaryFramingServer(YieldContext& y) noexcept;
     /** Permanently closes the pre-join record read API before attaching VMUX. */
@@ -95,6 +99,7 @@ private:
     static constexpr std::uint8_t BinaryFramingOffer = 3;
     static constexpr std::uint8_t BinaryFramingAck = 4;
     static constexpr std::uint8_t BinaryFramingVersion = 1;
+    static constexpr std::uint8_t BinaryFramingReplyFlag = 0x80;
     bool admission_response_seen_ = false; // admission coroutine only
     bool StartClientHandshake(YieldContext& y) noexcept;
     bool StartServerHandshake(YieldContext& y) noexcept;

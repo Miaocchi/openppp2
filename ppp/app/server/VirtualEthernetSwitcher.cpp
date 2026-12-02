@@ -50,6 +50,7 @@
 #include <ppp/transmissions/MultipathTransmission.h>
 #include <openssl/crypto.h>
 #include <cstring>
+#include <utility>
 
 /**
  * @file VirtualEthernetSwitcher.cpp
@@ -2250,10 +2251,13 @@ namespace ppp {
                     std::vector<std::uint8_t>& payload) noexcept {
                     return secured->ReadSecureRecord(y, type, payload);
                 };
+                bool binary_admission_reply = false;
                 const auto write_record = [&](RecordType type,
                     std::vector<std::uint8_t>& payload) noexcept {
-                    const bool ok = secured->WriteSecureRecord(y,
-                        static_cast<std::uint8_t>(type), payload.data(), payload.size());
+                    const auto record_type = static_cast<std::uint8_t>(type);
+                    const bool ok = std::exchange(binary_admission_reply, false)
+                        ? secured->WriteBinaryAdmissionResponse(y, record_type, payload.data(), payload.size())
+                        : secured->WriteSecureRecord(y, record_type, payload.data(), payload.size());
                     ClearSensitivePayload(payload);
                     return ok;
                 };
@@ -2267,6 +2271,13 @@ namespace ppp {
                         sizeof(ppp::transmissions::MultipathTransmission::BinaryFramingCarrierIdPrefix) - 1;
                     if (carrier_id.size() < prefix_length ||
                         std::memcmp(carrier_id.data(), prefix, prefix_length) != 0) return true;
+                    constexpr auto& reply_prefix =
+                        ppp::transmissions::MultipathTransmission::BinaryFramingReplyCarrierIdPrefix;
+                    if (!configuration->key.plaintext &&
+                        carrier_id.compare(0, sizeof(reply_prefix) - 1, reply_prefix) == 0) {
+                        binary_admission_reply = true;
+                        return true;
+                    }
                     if (!secured->NegotiateBinaryFramingServer(y)) {
                         ppp::telemetry::Log(Level::kDebug, "multipath",
                             "admission failed stage=binary-framing");
