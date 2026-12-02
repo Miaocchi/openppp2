@@ -126,9 +126,32 @@ BOOST_AUTO_TEST_CASE(tamper_wrong_psk_and_transcript_mismatch_fail_closed) {
     std::vector<std::uint8_t> record;
     BOOST_REQUIRE(c2.Seal(1, &byte, 1, record));
     record.back() ^= 0x80;
-    std::uint8_t type = 0; std::vector<std::uint8_t> plain;
+    std::uint8_t type = 7;
+    std::vector<std::uint8_t> plain{2, 3};
     BOOST_TEST(!s2.Open(record.data(), record.size(), type, plain));
     BOOST_TEST(s2.IsFailed());
+    BOOST_TEST(type == 0);
+    BOOST_TEST(plain.empty());
+}
+
+BOOST_AUTO_TEST_CASE(empty_and_full_records_round_trip_with_reused_buffers) {
+    noise::MultipathSecureChannel c, s;
+    BOOST_REQUIRE(Pair(c, s));
+    std::vector<std::uint8_t> payload(noise::MultipathRecordMaxPlaintext), record, plain;
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<std::uint8_t>(i);
+    }
+    std::uint8_t type = 0;
+    BOOST_REQUIRE(c.Seal(7, payload.data(), payload.size(), record));
+    BOOST_REQUIRE(s.Open(record.data(), record.size(), type, plain));
+    BOOST_TEST(type == 7);
+    BOOST_TEST(plain == payload);
+
+    BOOST_REQUIRE(c.Seal(8, nullptr, 0, record));
+    BOOST_TEST(record.size() == noise::MultipathRecordOverhead);
+    BOOST_REQUIRE(s.Open(record.data(), record.size(), type, plain));
+    BOOST_TEST(type == 8);
+    BOOST_TEST(plain.empty());
 }
 
 BOOST_AUTO_TEST_CASE(record_length_bounds_and_exact_frame_are_enforced) {
