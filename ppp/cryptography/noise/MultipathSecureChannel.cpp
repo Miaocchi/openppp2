@@ -342,14 +342,17 @@ bool MultipathSecureChannel::Seal(std::uint8_t type, const std::uint8_t* plain,
         const std::uint32_t cipher_size = static_cast<std::uint32_t>(size + 1 + TagSize);
         record.resize(HeaderSize + cipher_size);
         Put32(record.data(), cipher_size);
-        std::vector<std::uint8_t> inner(size + 1);
+        auto* inner = record.data() + HeaderSize;
         inner[0] = type;
-        if (size) std::memcpy(inner.data() + 1, plain, size);
+        if (size) std::memcpy(inner + 1, plain, size);
         Secret32& key = role_ == HandshakeRole::NetworkClientInitiator ? client_to_server_ : server_to_client_;
-        const bool ok = Aead(true, key, send_sequence_, record.data(), inner.data(), inner.size(),
-                             record.data() + HeaderSize, record.data() + HeaderSize + inner.size());
-        OPENSSL_cleanse(inner.data(), inner.size());
-        if (!ok) { record.clear(); return Fail(); }
+        const std::size_t inner_size = size + 1;
+        if (!Aead(true, key, send_sequence_, record.data(), inner, inner_size,
+                  inner, inner + inner_size)) {
+            OPENSSL_cleanse(inner, inner_size);
+            record.clear();
+            return Fail();
+        }
         ++send_sequence_;
         return true;
     } catch (...) { record.clear(); return Fail(); }
@@ -364,14 +367,21 @@ bool MultipathSecureChannel::Open(const std::uint8_t* record, std::size_t size,
         cipher_size < TagSize + 1 || receive_sequence_ == std::numeric_limits<std::uint64_t>::max()) return Fail();
     const std::size_t encrypted_size = cipher_size - TagSize;
     try {
-        std::vector<std::uint8_t> inner(encrypted_size);
+        plain.resize(encrypted_size);
         Secret32& key = role_ == HandshakeRole::NetworkClientInitiator ? server_to_client_ : client_to_server_;
         auto* tag = const_cast<std::uint8_t*>(record + HeaderSize + encrypted_size);
-        const bool ok = Aead(false, key, receive_sequence_, record, record + HeaderSize,
-                             encrypted_size, inner.data(), tag);
-        if (!ok) { OPENSSL_cleanse(inner.data(), inner.size()); return Fail(); }
-        type = inner[0]; plain.assign(inner.begin() + 1, inner.end());
-        OPENSSL_cleanse(inner.data(), inner.size());
+        if (!Aead(false, key, receive_sequence_, record, record + HeaderSize,
+                  encrypted_size, plain.data(), tag)) {
+            OPENSSL_cleanse(plain.data(), plain.size());
+            plain.clear();
+            return Fail();
+        }
+        // Strip the authenticated type byte and clear the unused trailing byte.
+        type = plain.front();
+        const std::size_t payload_size = encrypted_size - 1;
+        std::memmove(plain.data(), plain.data() + 1, payload_size);
+        OPENSSL_cleanse(&plain.back(), 1);
+        plain.pop_back();
         ++receive_sequence_;
         return true;
     } catch (...) { plain.clear(); return Fail(); }
