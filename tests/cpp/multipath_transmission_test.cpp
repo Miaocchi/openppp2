@@ -1,6 +1,8 @@
 #define BOOST_TEST_MODULE multipath_transmission_test
 #include <boost/test/included/unit_test.hpp>
 
+#include "multipath_test_certificate.h"
+
 #include <ppp/configurations/AppConfiguration.h>
 #include <ppp/coroutines/YieldContext.h>
 #include <ppp/transmissions/ITcpipTransmission.h>
@@ -10,9 +12,6 @@
 
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/ip/tcp.hpp>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
-#include <openssl/x509v3.h>
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -40,6 +39,7 @@
 using ppp::transmissions::MultipathTransmission;
 
 namespace {
+using multipath_test::EphemeralCa;
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
 using namespace std::chrono_literals;
@@ -72,9 +72,11 @@ ppp::cryptography::noise::MultipathHandshakeParameters TestParameters() {
 // prefix in the otherwise opaque admission request.  The prefix is only a
 // capability marker: the admission payload stays a single opaque identifier for
 // proof and lookup purposes.
-std::vector<std::uint8_t> AdmissionRequest(bool supports_binary_framing) {
+std::vector<std::uint8_t> AdmissionRequest(bool supports_binary_framing, bool binary_reply = false) {
+    const char* prefix = binary_reply ? MultipathTransmission::BinaryFramingReplyCarrierIdPrefix
+        : MultipathTransmission::BinaryFramingCarrierIdPrefix;
     const std::string value = supports_binary_framing
-        ? std::string(MultipathTransmission::BinaryFramingCarrierIdPrefix) + "create"
+        ? std::string(prefix) + "create"
         : std::string("create");
     return std::vector<std::uint8_t>(value.begin(), value.end());
 }
@@ -93,130 +95,6 @@ bool AdvertisesBinaryFraming(const std::vector<std::uint8_t>& control) {
         IsAdmissionRequest(control);
 }
 
-
-class EphemeralCa final {
-public:
-    EphemeralCa() {
-        const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        directory_ = std::filesystem::temp_directory_path() / ("openppp2-multipath-" + suffix);
-        std::filesystem::create_directory(directory_);
-        std::filesystem::permissions(directory_, std::filesystem::perms::owner_all,
-            std::filesystem::perm_options::replace);
-        ca_file_ = (directory_ / "ca.pem").string();
-        certificate_file_ = (directory_ / "server.pem").string();
-        key_file_ = (directory_ / "server.key").string();
-        if (const char* previous = std::getenv("SSL_CERT_FILE")) {
-            previous_ssl_cert_file_ = previous;
-            had_previous_ssl_cert_file_ = true;
-        }
-        EVP_PKEY* ca_key = GenerateKey();
-        EVP_PKEY* server_key = GenerateKey();
-        X509* ca = MakeCertificate(ca_key, nullptr, nullptr, true);
-        X509* server = MakeCertificate(server_key, ca, ca_key, false);
-        if (!ca_key || !server_key || !ca || !server ||
-            !WriteCertificate(ca_file_, ca) || !WriteCertificate(certificate_file_, server) ||
-            !WritePrivateKey(key_file_, server_key)) {
-            EVP_PKEY_free(ca_key);
-            EVP_PKEY_free(server_key);
-            X509_free(ca);
-            X509_free(server);
-            std::filesystem::remove_all(directory_);
-            throw std::runtime_error("test certificate generation failed");
-        }
-        EVP_PKEY_free(ca_key);
-        EVP_PKEY_free(server_key);
-        X509_free(ca);
-        X509_free(server);
-        std::filesystem::permissions(key_file_, std::filesystem::perms::owner_read |
-            std::filesystem::perms::owner_write, std::filesystem::perm_options::replace);
-#if defined(_WIN32)
-        _putenv_s("SSL_CERT_FILE", ca_file_.c_str());
-#else
-        setenv("SSL_CERT_FILE", ca_file_.c_str(), 1);
-#endif
-    }
-
-    ~EphemeralCa() {
-#if defined(_WIN32)
-        _putenv_s("SSL_CERT_FILE", had_previous_ssl_cert_file_ ? previous_ssl_cert_file_.c_str() : "");
-#else
-        if (had_previous_ssl_cert_file_) setenv("SSL_CERT_FILE", previous_ssl_cert_file_.c_str(), 1);
-        else unsetenv("SSL_CERT_FILE");
-#endif
-        std::filesystem::remove_all(directory_);
-    }
-
-    const std::string& CaFile() const noexcept { return ca_file_; }
-    const std::string& CertificateFile() const noexcept { return certificate_file_; }
-    const std::string& KeyFile() const noexcept { return key_file_; }
-
-private:
-    static EVP_PKEY* GenerateKey() {
-        EVP_PKEY_CTX* context = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
-        EVP_PKEY* key = nullptr;
-        const bool ok = context && EVP_PKEY_keygen_init(context) > 0 &&
-            EVP_PKEY_CTX_set_ec_paramgen_curve_nid(context, NID_X9_62_prime256v1) > 0 &&
-            EVP_PKEY_keygen(context, &key) > 0;
-        EVP_PKEY_CTX_free(context);
-        if (!ok) { EVP_PKEY_free(key); return nullptr; }
-        return key;
-    }
-
-    static bool AddExtension(X509* certificate, X509* issuer, int nid, const char* value) {
-        X509V3_CTX context;
-        X509V3_set_ctx(&context, issuer ? issuer : certificate, certificate, nullptr, nullptr, 0);
-        X509_EXTENSION* extension = X509V3_EXT_conf_nid(nullptr, &context, nid, const_cast<char*>(value));
-        if (!extension) return false;
-        const bool ok = X509_add_ext(certificate, extension, -1) == 1;
-        X509_EXTENSION_free(extension);
-        return ok;
-    }
-
-    static X509* MakeCertificate(EVP_PKEY* key, X509* issuer, EVP_PKEY* issuer_key, bool is_ca) {
-        if (!key) return nullptr;
-        X509* certificate = X509_new();
-        if (!certificate) return nullptr;
-        X509_set_version(certificate, 2);
-        ASN1_INTEGER_set(X509_get_serialNumber(certificate), is_ca ? 1 : 2);
-        X509_gmtime_adj(X509_getm_notBefore(certificate), -60);
-        X509_gmtime_adj(X509_getm_notAfter(certificate), 3600);
-        X509_set_pubkey(certificate, key);
-        X509_NAME* subject = X509_get_subject_name(certificate);
-        X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
-            reinterpret_cast<const unsigned char*>(is_ca ? "OpenPPP2 Test CA" : "localhost"), -1, -1, 0);
-        X509_set_issuer_name(certificate, issuer ? X509_get_subject_name(issuer) : subject);
-        bool ok = AddExtension(certificate, issuer, NID_basic_constraints, is_ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
-        if (is_ca) ok = ok && AddExtension(certificate, issuer, NID_key_usage, "critical,keyCertSign,cRLSign");
-        else ok = ok && AddExtension(certificate, issuer, NID_key_usage, "critical,digitalSignature,keyEncipherment") &&
-            AddExtension(certificate, issuer, NID_ext_key_usage, "serverAuth") &&
-            AddExtension(certificate, issuer, NID_subject_alt_name, "DNS:localhost");
-        if (!ok || X509_sign(certificate, issuer_key ? issuer_key : key, EVP_sha256()) <= 0) {
-            X509_free(certificate);
-            return nullptr;
-        }
-        return certificate;
-    }
-
-    static bool WriteCertificate(const std::string& path, X509* certificate) {
-        FILE* file = std::fopen(path.c_str(), "wb");
-        if (!file) return false;
-        bool ok = PEM_write_X509(file, certificate) == 1;
-        std::fclose(file);
-        return ok;
-    }
-
-    static bool WritePrivateKey(const std::string& path, EVP_PKEY* key) {
-        FILE* file = std::fopen(path.c_str(), "wb");
-        if (!file) return false;
-        bool ok = PEM_write_PrivateKey(file, key, nullptr, nullptr, 0, nullptr, nullptr) == 1;
-        std::fclose(file);
-        return ok;
-    }
-
-    std::filesystem::path directory_;
-    std::string ca_file_, certificate_file_, key_file_, previous_ssl_cert_file_;
-    bool had_previous_ssl_cert_file_ = false;
-};
 
 class TcpMultipathPair final {
 public:
@@ -297,6 +175,35 @@ public:
         return CompleteApplicationHandshake();
     }
 
+    bool RunFastResumeHandshake() {
+        for (int i = 0; i < 4; ++i) threads_.emplace_back([context = context_]() { context->run(); });
+        if (!StartNoise() || !Admit()) return false;
+        const auto client_bytes = client_statistics_->OutgoingTraffic.load();
+        const auto server_bytes = server_statistics_->OutgoingTraffic.load();
+        const ppp::Int128 nmux = client_secure_->MakeFastResumeClientHandshake();
+        const auto kf = static_cast<std::uint32_t>(client_secure_->GetConfiguration()->key.kf);
+        ppp::Int128 ivv = 0;
+        if (nmux == 0 ||
+            server_secure_->AcceptFastResumeClientHandshake(nmux ^ 1, kf, ivv) ||
+            server_secure_->AcceptFastResumeClientHandshake(nmux, kf ^ 0x1000, ivv) ||
+            server_secure_->IsHandshakeComplete() ||
+            !server_secure_->AcceptFastResumeClientHandshake(nmux, kf, ivv) ||
+            !client_secure_->AcceptFastResumeServerHandshake(ivv)) return false;
+
+        return client_secure_->IsHandshakeComplete() && server_secure_->IsHandshakeComplete() &&
+            client_secure_->PeerSupportsTransportAuthV1() && server_secure_->PeerSupportsTransportAuthV1() &&
+            client_statistics_->OutgoingTraffic.load() == client_bytes &&
+            server_statistics_->OutgoingTraffic.load() == server_bytes &&
+            client_secure_->BeginApplicationIO() && server_secure_->BeginApplicationIO();
+    }
+
+    void EnableBinaryAdmissionReply(bool client, bool server) noexcept {
+        client_binary_reply_ = client;
+        server_binary_reply_ = server;
+    }
+
+    std::uint64_t AdmissionBytesSentByClient() const noexcept { return admission_bytes_sent_by_client_; }
+
     bool StartNoise(std::chrono::milliseconds response_delay = {}) {
         pending_.store(2);
         const bool server_spawned = ppp::coroutines::YieldContext::Spawn(nullptr, *context_, server_strand_.get(),
@@ -328,6 +235,7 @@ public:
     // create request and reads the ordinary ready response, while an upgraded
     // client advertises binary framing and consumes the responder's offer.
     bool Admit() {
+        const auto bytes_before = client_statistics_->OutgoingTraffic.load();
         pending_.store(2);
         const bool server_spawned = ppp::coroutines::YieldContext::Spawn(nullptr, *context_, server_strand_.get(),
             [this](ppp::coroutines::YieldContext& y) noexcept {
@@ -336,30 +244,36 @@ public:
                 const bool read = server_secure_ && server_secure_->ReadSecureRecord(y, type, control) &&
                     type == MultipathTransmission::ControlRecord && IsAdmissionRequest(control);
                 const bool advertised = read && AdvertisesBinaryFraming(control);
-                const bool negotiate = !server_supports_binary_framing_ || !advertised ||
-                    server_secure_->NegotiateBinaryFramingServer(y);
-                server_control_ok_.store(read && negotiate &&
-                    server_secure_->WriteSecureRecord(y, MultipathTransmission::ControlRecord, "ready", 5));
+                constexpr auto& prefix = MultipathTransmission::BinaryFramingReplyCarrierIdPrefix;
+                const bool binary_reply = server_binary_reply_ && advertised && control.size() >= sizeof(prefix) - 1 &&
+                    std::equal(std::begin(prefix), std::end(prefix) - 1, control.begin());
+                const bool written = binary_reply
+                    ? server_secure_->WriteBinaryAdmissionResponse(y, MultipathTransmission::ControlRecord, "ready", 5)
+                    : read && (!server_supports_binary_framing_ || !advertised ||
+                        server_secure_->NegotiateBinaryFramingServer(y)) &&
+                        server_secure_->WriteSecureRecord(y, MultipathTransmission::ControlRecord, "ready", 5);
+                server_control_ok_.store(written);
                 pending_.fetch_sub(1);
             });
         const bool client_spawned = ppp::coroutines::YieldContext::Spawn(nullptr, *context_, client_strand_.get(),
             [this](ppp::coroutines::YieldContext& y) noexcept {
                 const std::vector<std::uint8_t> request =
-                    AdmissionRequest(client_supports_binary_framing_);
+                    AdmissionRequest(client_supports_binary_framing_, client_binary_reply_);
                 const bool write = client_secure_ && client_secure_->WriteSecureRecord(y,
                     MultipathTransmission::ControlRecord, request.data(), request.size());
                 std::uint8_t type = 0;
                 std::vector<std::uint8_t> control;
                 const bool read = client_secure_ && (client_supports_binary_framing_
-                    ? client_secure_->ReadAdmissionResponse(y, type, control)
+                    ? client_secure_->ReadAdmissionResponse(y, type, control, client_binary_reply_)
                     : client_secure_->ReadSecureRecord(y, type, control));
                 client_control_ok_.store(write && read &&
                     type == MultipathTransmission::ControlRecord &&
                     control == std::vector<std::uint8_t>{'r','e','a','d','y'});
                 pending_.fetch_sub(1);
             });
-        return server_spawned && client_spawned && WaitFor([this]() { return pending_.load() == 0; }) &&
-            server_control_ok_.load() && client_control_ok_.load();
+        if (!server_spawned || !client_spawned || !WaitFor([this]() { return pending_.load() == 0; })) return false;
+        admission_bytes_sent_by_client_ = client_statistics_->OutgoingTraffic.load() - bytes_before;
+        return server_control_ok_.load() && client_control_ok_.load();
     }
 
     bool CompleteApplicationHandshake() {
@@ -781,6 +695,9 @@ private:
     bool corrupt_noise_ = false;
     bool client_supports_binary_framing_ = true;
     bool server_supports_binary_framing_ = true;
+    bool client_binary_reply_ = false;
+    bool server_binary_reply_ = false;
+    std::uint64_t admission_bytes_sent_by_client_ = 0;
     bool plaintext_ = false;
 };
 
@@ -1553,6 +1470,19 @@ BOOST_AUTO_TEST_CASE(tcp_adapter_secure_control_legacy_handshake_and_fragmented_
     BOOST_TEST(pair.DisposeDuringQueuedWrites());
 }
 
+BOOST_AUTO_TEST_CASE(fast_resume_inner_handshake_allows_application_io_without_ppp_handshake_records) {
+    for (const bool binary : {false, true}) {
+        TcpMultipathPair pair(false, nullptr, "localhost", 7, 7, false, binary, binary);
+        pair.EnableBinaryAdmissionReply(binary, binary);
+        BOOST_REQUIRE(pair.RunFastResumeHandshake());
+        BOOST_TEST(pair.ExportersMatch());
+        BOOST_TEST(pair.RoundTrip("client first application packet"));
+        BOOST_TEST(pair.RoundTrip("server first application packet", true));
+        BOOST_REQUIRE(pair.CreateMuxPair());
+        BOOST_TEST(pair.MuxRoundTrip("first mux packet"));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(main_and_mux_logical_streams_share_one_authenticated_carrier) {
     TcpMultipathPair pair;
     BOOST_REQUIRE(pair.Run());
@@ -1769,6 +1699,29 @@ BOOST_AUTO_TEST_CASE(legacy_client_or_server_keeps_base94_and_still_round_trips)
         // Still one authenticated Noise session: no extra handshake ran.
         BOOST_TEST(pair.ExportersMatch());
     }
+}
+
+BOOST_AUTO_TEST_CASE(binary_admission_reply_skips_ack_and_interoperates_with_offer_ack_peers) {
+    TcpMultipathPair upgraded;
+    upgraded.EnableBinaryAdmissionReply(true, true);
+    BOOST_REQUIRE(upgraded.Run());
+    BOOST_TEST(upgraded.ClientTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(upgraded.ServerTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_REQUIRE(upgraded.CreateMuxPair());
+    BOOST_REQUIRE(upgraded.MuxRoundTrip(std::string(20000, 'm')));
+
+    TcpMultipathPair older_server;
+    older_server.EnableBinaryAdmissionReply(true, false);
+    BOOST_REQUIRE(older_server.Run());
+    BOOST_TEST(older_server.ClientTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(older_server.ServerTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(older_server.AdmissionBytesSentByClient() > upgraded.AdmissionBytesSentByClient());
+
+    TcpMultipathPair older_client;
+    older_client.EnableBinaryAdmissionReply(false, true);
+    BOOST_REQUIRE(older_client.Run());
+    BOOST_TEST(older_client.ClientTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
+    BOOST_TEST(older_client.ServerTransmission()->IsAuthenticatedMultipathBinaryFramingEnabled());
 }
 
 BOOST_AUTO_TEST_CASE(tcp_supporting_peers_switch_then_large_mux_record_avoids_base94) {

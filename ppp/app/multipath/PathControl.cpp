@@ -58,10 +58,10 @@ PathTransition PathControl::Accept(PathState next, PathEvent event) noexcept {
 
 void PathControl::ScheduleBackoff(FailureClass failure, std::uint64_t now_ms,
                                   PathTransition& transition,
-                                  std::uint64_t retry_at_ms) noexcept {
+                                  std::optional<std::uint64_t> retry_at_ms) noexcept {
     transition.failure = failure;
     snapshot_.last_failure = failure;
-    snapshot_.retry_at_ms = retry_at_ms > now_ms ? retry_at_ms : now_ms + 1000;
+    snapshot_.retry_at_ms = retry_at_ms && *retry_at_ms >= now_ms ? *retry_at_ms : now_ms + 1000;
     transition.next = PathState::Backoff;
     snapshot_.state = PathState::Backoff;
     AddEffect(transition, PathEffectKind::ScheduleRetry, snapshot_.retry_at_ms, failure);

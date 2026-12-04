@@ -109,7 +109,7 @@ struct PressureData final {
 };
 struct FailureData final {
     FailureClass failure = FailureClass::None;
-    std::uint64_t retry_at_ms = 0;
+    std::optional<std::uint64_t> retry_at_ms;
 };
 struct TimerData final {
     std::uint64_t deadline_ms = 0;

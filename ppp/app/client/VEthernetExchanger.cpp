@@ -1223,6 +1223,10 @@ namespace ppp {
                 }
                 multipath_paths_.Stop();
                 {
+                    std::lock_guard<std::mutex> lock(multipath_reconnect_mutex_);
+                    if (multipath_reconnect_timer_) Socket::Cancel(*multipath_reconnect_timer_);
+                }
+                {
                     std::lock_guard<std::mutex> lock(multipath_session_mutex_);
                     multipath_ticket_ = ppp::app::multipath::SessionTicket();
                     multipath_create_request_id_.clear();
@@ -1818,7 +1822,7 @@ namespace ppp {
                 };
                 const char* const carrier_prefix = configuration->key.plaintext
                     ? "carrier/"
-                    : ppp::transmissions::MultipathTransmission::BinaryFramingCarrierIdPrefix;
+                    : ppp::transmissions::MultipathTransmission::BinaryFramingReplyCarrierIdPrefix;
                 std::string carrier_id;
                 if (!make_id(carrier_prefix, carrier_id)) return nullptr;
 
@@ -1834,6 +1838,7 @@ namespace ppp {
                     return nullptr;
                 }
 
+                const auto noise_started = std::chrono::steady_clock::now();
                 ppp::cryptography::noise::Bytes32 psk_bytes{};
                 std::memcpy(psk_bytes.data(), key->secret.data(), psk_bytes.size());
                 ppp::cryptography::noise::Secret32 psk(std::move(psk_bytes));
@@ -1851,6 +1856,9 @@ namespace ppp {
                     raw->Dispose();
                     return nullptr;
                 }
+                const auto admission_started = std::chrono::steady_clock::now();
+                ppp::telemetry::Histogram("multipath.dial.noise_ms",
+                    std::chrono::duration_cast<std::chrono::milliseconds>(admission_started - noise_started).count());
 
                 const SessionId client_session_id = ClientSessionIdFromInt128(GetId());
                 const std::string identity = key->id;
@@ -1864,17 +1872,26 @@ namespace ppp {
                     ClearSensitivePayload(context_bytes);
                     return ok;
                 };
-                const auto exchange_record = [&secured, &path_attempt, &y](RecordType request_type,
-                    std::vector<std::uint8_t>& request, RecordType response_type,
+                const auto send_record = [&secured, &path_attempt, &y](RecordType type,
+                    std::vector<std::uint8_t>& request) noexcept {
+                    const bool ok = path_attempt->IsActive() && secured->WriteSecureRecord(y,
+                        static_cast<std::uint8_t>(type), request.data(), request.size());
+                    ClearSensitivePayload(request);
+                    return ok;
+                };
+                const auto receive_record = [&secured, &path_attempt, &y, &configuration](RecordType type,
                     std::vector<std::uint8_t>& response) noexcept {
                     std::uint8_t received_type = 0;
-                    const bool ok = path_attempt->IsActive() && secured->WriteSecureRecord(y,
-                        static_cast<std::uint8_t>(request_type), request.data(), request.size()) &&
-                        secured->ReadAdmissionResponse(y, received_type, response) &&
-                        received_type == static_cast<std::uint8_t>(response_type) && path_attempt->IsActive();
-                    ClearSensitivePayload(request);
+                    const bool ok = path_attempt->IsActive() &&
+                        secured->ReadAdmissionResponse(y, received_type, response, !configuration->key.plaintext) &&
+                        received_type == static_cast<std::uint8_t>(type) && path_attempt->IsActive();
                     if (!ok) ClearSensitivePayload(response);
                     return ok;
+                };
+                const auto exchange_record = [&send_record, &receive_record](RecordType request_type,
+                    std::vector<std::uint8_t>& request, RecordType response_type,
+                    std::vector<std::uint8_t>& response) noexcept {
+                    return send_record(request_type, request) && receive_record(response_type, response);
                 };
 
                 SessionTicket ticket;
@@ -1888,14 +1905,15 @@ namespace ppp {
                         ticket.generation = multipath_ticket_.generation;
                         ticket.credential = CleansedSecret(multipath_ticket_.credential.Value());
                         ticket.grace = multipath_ticket_.grace;
-                        multipath_control_state_.Reset(ticket.generation);
+                        ticket.fast_resume = multipath_ticket_.fast_resume;
+                        ticket.fast_resume_handshake = multipath_ticket_.fast_resume_handshake;
                         has_ticket = true;
                     }
                     create_request_id = multipath_create_request_id_;
                 }
 
                 if (!has_ticket) {
-                    if (create_request_id.empty() && !make_id("create/", create_request_id)) {
+                    if (create_request_id.empty() && !make_id(FastResumeHandshakeCreatePrefix, create_request_id)) {
                         path_attempt->Complete(); raw->Dispose(); return nullptr;
                     }
                     bool recover_create;
@@ -1987,20 +2005,34 @@ namespace ppp {
                     ticket.generation = created.generation;
                     ticket.credential = CleansedSecret(created.credential);
                     ticket.grace = std::chrono::milliseconds(created.grace_ms);
+                    ticket.fast_resume = created.fast_resume;
+                    ticket.fast_resume_handshake = created.fast_resume_handshake;
                     OPENSSL_cleanse(created.credential.data(), created.credential.size());
                     {
-                        std::lock_guard<std::mutex> lock(multipath_session_mutex_);
+                        std::scoped_lock lock(multipath_session_mutex_, multipath_control_mutex_);
+                        multipath_control_state_.Reset(ticket.generation);
                         multipath_ticket_ = std::move(ticket);
                         ticket.id = multipath_ticket_.id;
                         ticket.client_session_id = multipath_ticket_.client_session_id;
                         ticket.generation = multipath_ticket_.generation;
                         ticket.credential = CleansedSecret(multipath_ticket_.credential.Value());
                         ticket.grace = multipath_ticket_.grace;
+                        ticket.fast_resume = multipath_ticket_.fast_resume;
+                        ticket.fast_resume_handshake = multipath_ticket_.fast_resume_handshake;
                     }
                 }
 
+                const bool fast_resume = resume && has_ticket && ticket.fast_resume;
+                const bool with_handshake = fast_resume && ticket.fast_resume_handshake &&
+                    role == ppp::transmissions::TcpTransmissionRole::Main;
                 std::string join_request_id;
-                if (!make_id(resume ? "resume/" : "join/", join_request_id)) {
+                if (fast_resume) {
+                    // Keep the request ID across lost replies. Every attempt still
+                    // uses a new nonce, carrier ID and Noise exporter binding.
+                    try { join_request_id = "resume/fast/" + std::to_string(ticket.generation); }
+                    catch (...) { path_attempt->Complete(); raw->Dispose(); return nullptr; }
+                }
+                else if (!make_id(resume ? "resume/" : "join/", join_request_id)) {
                     path_attempt->Complete(); raw->Dispose(); return nullptr;
                 }
                 JoinRequest join;
@@ -2018,60 +2050,92 @@ namespace ppp {
                         multipath_control_state_.ReceiveOperationCommitted();
                 }
                 if (RAND_bytes(join.client_nonce.data(), static_cast<int>(join.client_nonce.size())) != 1 ||
-                    !bind_candidate(join.request_id, carrier_id, join.client_nonce, join.candidate_binding) ||
-                    !ComputeJoinProof(ticket.credential.Value(), join, join.proof)) {
+                    !bind_candidate(join.request_id, carrier_id, join.client_nonce, join.candidate_binding)) {
                     path_attempt->Complete(); raw->Dispose(); return nullptr;
                 }
-                const auto exchange_join_phase = [&exchange_record, &ticket](JoinRequest& current,
+                const auto send_join_phase = [&send_record, &ticket, &join](JoinPhase phase) noexcept {
+                    join.phase = phase;
+                    std::vector<std::uint8_t> payload;
+                    const bool ok = ComputeJoinProof(ticket.credential.Value(), join, join.proof) &&
+                        EncodeJoinRequest(join, payload) && send_record(RecordType::JoinRequest, payload);
+                    ClearSensitivePayload(payload);
+                    return ok;
+                };
+                const auto receive_join_phase = [&receive_record, &ticket, &join](JoinPhase phase,
                     JoinResponse& response) noexcept {
-                    std::vector<std::uint8_t> request_payload, response_payload;
-                    const bool ok = EncodeJoinRequest(current, request_payload) &&
-                        exchange_record(RecordType::JoinRequest, request_payload,
-                            RecordType::JoinResponse, response_payload) &&
-                        DecodeJoinResponse(response_payload.data(), response_payload.size(), response);
+                    std::vector<std::uint8_t> response_payload;
+                    const bool ok = receive_record(RecordType::JoinResponse, response_payload) &&
+                        DecodeJoinResponse(response_payload.data(), response_payload.size(), response,
+                            phase == JoinPhase::FastResumeHandshake);
                     ClearSensitivePayload(response_payload);
-                    if (!ok) return false;
-                    JoinRequest proof_request = current;
-                    if (current.phase == JoinPhase::Reserve) {
-                        proof_request.phase = JoinPhase::Confirm;
-                    }
+                    if (!ok || (phase != JoinPhase::Reserve && response.server_nonce != join.server_nonce)) return false;
+                    JoinRequest proof_request = join;
+                    proof_request.phase = phase == JoinPhase::Reserve ? JoinPhase::Confirm : phase;
                     proof_request.server_nonce = response.server_nonce;
                     return VerifyJoinResponseProof(ticket.credential.Value(), proof_request,
-                        response.server_committed_operation_sequence, response.proof);
+                        response.server_committed_operation_sequence, response.proof, response.generation,
+                        response.server_handshake);
                 };
                 std::vector<ControlMessage> replay_controls;
                 JoinResponse join_response;
-                if (!exchange_join_phase(join, join_response) ||
-                    (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate)) {
-                    path_attempt->Complete(); raw->Dispose(); return nullptr;
+                if (fast_resume) {
+                    const auto phase = with_handshake ? JoinPhase::FastResumeHandshake : JoinPhase::FastResume;
+                    if (with_handshake) {
+                        const Int128 nmux = secured->MakeFastResumeClientHandshake();
+                        if (nmux == 0) {
+                            path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        }
+                        join.client_handshake = ClientSessionIdFromInt128(nmux);
+                        join.client_handshake_kf = static_cast<std::uint32_t>(configuration->key.kf);
+                    }
+                    if (!send_join_phase(phase) ||
+                        !receive_join_phase(phase, join_response) ||
+                        join_response.result != JoinResult::Committed || join_response.generation <= ticket.generation) {
+                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                    }
+                    if (with_handshake && !secured->AcceptFastResumeServerHandshake(
+                            ClientSessionIdToInt128(join_response.server_handshake))) {
+                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                    }
+                    ppp::telemetry::Count("multipath.dial.fast_resume", 1);
+                    if (with_handshake) ppp::telemetry::Count("multipath.dial.fast_resume_handshake", 1);
                 }
-                join.phase = JoinPhase::Confirm;
-                join.server_nonce = join_response.server_nonce;
-                if (!ComputeJoinProof(ticket.credential.Value(), join, join.proof) ||
-                    !exchange_join_phase(join, join_response) ||
-                    (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate)) {
-                    path_attempt->Complete(); raw->Dispose(); return nullptr;
+                else {
+                    if (!send_join_phase(JoinPhase::Reserve) || !receive_join_phase(JoinPhase::Reserve, join_response) ||
+                        (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate)) {
+                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                    }
+                    join.server_nonce = join_response.server_nonce;
+                    // Both proofs use the nonce from Reserve. The server verifies
+                    // Confirm before reading Commit, and we still verify both replies.
+                    if (!send_join_phase(JoinPhase::Confirm) || !send_join_phase(JoinPhase::Commit) ||
+                        !receive_join_phase(JoinPhase::Confirm, join_response) ||
+                        (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate) ||
+                        !receive_join_phase(JoinPhase::Commit, join_response) || join_response.result != JoinResult::Committed) {
+                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                    }
                 }
-                join.phase = JoinPhase::Commit;
-                if (!ComputeJoinProof(ticket.credential.Value(), join, join.proof) ||
-                    !exchange_join_phase(join, join_response) || join_response.result != JoinResult::Committed) {
-                    path_attempt->Complete(); raw->Dispose(); return nullptr;
-                }
+                ppp::telemetry::Histogram("multipath.dial.admission_ms",
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - admission_started).count());
                 if (resume && join_response.generation > ticket.generation) {
                     bool reconciled = false;
                     {
-                        std::lock_guard<std::mutex> lock(multipath_control_mutex_);
-                        reconciled = multipath_control_state_.AdvanceGeneration(
-                            join_response.generation,
-                            join_response.server_committed_operation_sequence,
-                            replay_controls);
+                        std::scoped_lock lock(multipath_session_mutex_, multipath_control_mutex_);
+                        reconciled = multipath_ticket_.id == ticket.id &&
+                            multipath_ticket_.generation == ticket.generation &&
+                            multipath_control_state_.AdvanceGeneration(
+                                join_response.generation,
+                                join_response.server_committed_operation_sequence,
+                                replay_controls);
+                        if (reconciled) {
+                            multipath_ticket_.generation = join_response.generation;
+                            multipath_resume_primary_.store(false, std::memory_order_release);
+                        }
                     }
                     if (!reconciled) {
                         path_attempt->Complete(); raw->Dispose(); return nullptr;
                     }
-                    std::lock_guard<std::mutex> lock(multipath_session_mutex_);
-                    multipath_ticket_.generation = join_response.generation;
-                    multipath_resume_primary_.store(false, std::memory_order_release);
                 }
                 OPENSSL_cleanse(join.client_nonce.data(), join.client_nonce.size());
                 OPENSSL_cleanse(join.candidate_binding.data(), join.candidate_binding.size());
@@ -2834,12 +2898,20 @@ namespace ppp {
                     ppp::app::multipath::PathManager::Attempt primary_path_slot;
                     std::shared_ptr<void> primary_path_lifetime;
                     bool primary_path_joined = false;
+                    bool primary_ran = false;
+                    bool retry_primary_immediately = false;
                     ITransmissionPtr transmission;
                     if (multipath_enabled) {
-                        if (multipath_paths_.BeginAttempt(Executors::GetTickCount(), primary_path_slot)) {
+                        bool resume = false;
+                        {
+                            std::lock_guard<std::mutex> lock(multipath_reconnect_mutex_);
+                            multipath_reconnect_pending_ = false;
+                            multipath_paths_.BeginAttempt(Executors::GetTickCount(), primary_path_slot);
+                            resume = multipath_resume_primary_.load(std::memory_order_acquire);
+                        }
+                        if (primary_path_slot.valid) {
                             multipath_paths_.MarkAuthenticating(primary_path_slot);
                             std::shared_ptr<ppp::app::multipath::PathAttempt> path_attempt;
-                            const bool resume = multipath_resume_primary_.load(std::memory_order_acquire);
                             transmission = OpenMultipathCarrier(context, strand, primary_path_slot,
                                 ppp::transmissions::TcpTransmissionRole::Main,
                                 resume, path_attempt, y);
@@ -2926,7 +2998,8 @@ namespace ppp {
                             bool sent_fresh_probe = false;
                             SessionResumeNegotiationResult negotiation =
                                 SessionResumeNegotiationResult::Fresh;
-                            established = transmission->HandshakeServer(y, GetId(), true);
+                            established = (multipath_enabled && transmission->IsHandshakeComplete()) ||
+                                transmission->HandshakeServer(y, GetId(), true);
                             if (established && multipath_enabled) {
                                 // RunMultipath has already authenticated and committed this carrier.
                                 // Its inner handshake advertises the underlying TCP/WS capabilities,
@@ -3083,6 +3156,7 @@ namespace ppp {
                                 ppp::telemetry::Log(Level::kInfo, "protocol", "session established role=main");
                                 if (static_echo_.StaticEchoAllocatedToRemoteExchanger(y)) {
                                     reconnection_policy.Reset();
+                                    primary_ran = true;
                                     if (Run(transmission, y)) {
                                         main_run_ok = true;
                                         run_once = true;
@@ -3128,7 +3202,7 @@ namespace ppp {
                     }
                     if (multipath_enabled && primary_path_joined) {
                         const bool lost = multipath_paths_.CarrierLost(primary_path_slot,
-                            Executors::GetTickCount());
+                            Executors::GetTickCount(), primary_ran ? &retry_primary_immediately : nullptr);
                         if (lost && multipath_paths_.JoinedCarriers() == 0) {
                             multipath_resume_primary_.store(true, std::memory_order_release);
                         }
@@ -3152,11 +3226,17 @@ namespace ppp {
                     if (disposed_.load(std::memory_order_acquire)) {
                         break;
                     }
+                    if (retry_primary_immediately) {
+                        ppp::telemetry::Count("multipath.primary.retry_immediately", 1);
+                        continue;
+                    }
                     const uint64_t entropy =
                         (static_cast<uint64_t>(static_cast<uint32_t>(RandomNext())) << 32) |
                         static_cast<uint32_t>(RandomNext());
                     const uint64_t delay_ms = reconnection_policy.OnFailure(entropy);
-                    if (!Sleep(static_cast<int64_t>(delay_ms), context, y)) {
+                    const bool retry = multipath_enabled ? WaitForMultipathReconnect(delay_ms, context, y)
+                        : Sleep(static_cast<int64_t>(delay_ms), context, y);
+                    if (!retry) {
                         break;
                     }
                 }
@@ -3298,11 +3378,23 @@ namespace ppp {
                                     attempt = found->second;
                                     self->multipath_link_attempts_.erase(found);
                                 }
-                                if (retired) self->multipath_paths_.CarrierRetired(attempt);
-                                else self->multipath_paths_.CarrierLost(attempt, Executors::GetTickCount());
+                                std::lock_guard<std::mutex> lock(self->multipath_reconnect_mutex_);
+                                if (self->disposed_.load(std::memory_order_acquire)) return;
+                                bool retry_immediately = false;
+                                const bool removed = retired ? self->multipath_paths_.CarrierRetired(attempt)
+                                    : self->multipath_paths_.CarrierLost(attempt, Executors::GetTickCount(),
+                                        &retry_immediately);
+                                if (!removed) return;
                                 if (self->multipath_paths_.JoinedCarriers() == 0) {
                                     self->multipath_resume_primary_.store(true,
                                         std::memory_order_release);
+                                }
+                                if (retry_immediately) {
+                                    self->multipath_reconnect_pending_ = true;
+                                    if (self->multipath_reconnect_timer_) {
+                                        Socket::Cancel(*self->multipath_reconnect_timer_);
+                                    }
+                                    ppp::telemetry::Count("multipath.primary.retry_after_child_loss", 1);
                                 }
                             });
                             std::uint32_t grace_ms = 0;
@@ -5672,6 +5764,35 @@ namespace ppp {
 
             bool VEthernetExchanger::StaticEchoPacketToRemoteExchanger(const std::shared_ptr<Byte>& packet, int packet_length) noexcept {
                 return static_echo_.StaticEchoPacketToRemoteExchanger(packet, packet_length);
+            }
+
+            bool VEthernetExchanger::WaitForMultipathReconnect(uint64_t timeout_ms,
+                const ContextPtr& context, YieldContext& y) noexcept {
+                auto timer = make_shared_object<boost::asio::steady_timer>(*context);
+                auto status = make_shared_object<std::atomic_int>(-1);
+                if (!timer || !status) {
+                    return ppp::diagnostics::SetLastError(ppp::diagnostics::ErrorCode::RuntimeTimerCreateFailed);
+                }
+
+                YieldContext::Anchor anchor;
+                {
+                    std::lock_guard<std::mutex> lock(multipath_reconnect_mutex_);
+                    if (disposed_.load(std::memory_order_acquire)) return false;
+                    if (multipath_reconnect_pending_) return true;
+                    anchor = y.Arm();
+                    if (!anchor) return false;
+                    timer->expires_after(Timer::DurationTime(std::max<uint64_t>(1, timeout_ms)));
+                    timer->async_wait([status, anchor](const boost::system::error_code& ec) noexcept {
+                        ppp::coroutines::asio::R(anchor, *status,
+                            !ec || ec == boost::asio::error::operation_aborted);
+                    });
+                    multipath_reconnect_timer_ = timer;
+                }
+
+                const bool resumed = y.Suspend(anchor);
+                std::lock_guard<std::mutex> lock(multipath_reconnect_mutex_);
+                multipath_reconnect_timer_.reset();
+                return resumed && status->load() > 0 && !disposed_.load(std::memory_order_acquire);
             }
 
             bool VEthernetExchanger::Sleep(int64_t timeout, const ContextPtr& context, YieldContext& y) noexcept {

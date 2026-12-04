@@ -934,6 +934,7 @@ namespace ppp {
                  * @return true if sleep completed normally; false if disposed during wait.
                  */
                 bool                                                                    Sleep(int64_t timeout, const ContextPtr& context, YieldContext& y) noexcept;
+                bool                                                                    WaitForMultipathReconnect(uint64_t timeout_ms, const ContextPtr& context, YieldContext& y) noexcept;
 
 #if defined(_ANDROID)
                 /**
@@ -1228,6 +1229,10 @@ namespace ppp {
                 std::string                                                             multipath_create_request_id_;
                 bool                                                                    multipath_query_pending_create_ = false;
                 std::atomic_bool                                                        multipath_resume_primary_{false};
+                // Serializes the child-loss notification with the primary's next attempt and wait.
+                std::mutex                                                              multipath_reconnect_mutex_;
+                DeadlineTimerPtr                                                        multipath_reconnect_timer_;
+                bool                                                                    multipath_reconnect_pending_ = false;
                 std::mutex                                                              multipath_control_mutex_;
                 ppp::app::multipath::ReliableControlState                              multipath_control_state_;
                 std::mutex                                                              multipath_link_attempts_mutex_;

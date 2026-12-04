@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <vector>
 #include <utility>
 
@@ -18,12 +19,15 @@ void Put16(std::vector<std::uint8_t>& out, std::size_t value) {
     out.push_back(static_cast<std::uint8_t>(value >> 8));
     out.push_back(static_cast<std::uint8_t>(value));
 }
+void Put32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    for (int i = 3; i >= 0; --i) out.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
+}
 void Put64(std::vector<std::uint8_t>& out, std::uint64_t value) {
     for (int i = 7; i >= 0; --i) out.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
 }
 bool Valid(const JoinRequest& r) noexcept {
     return (r.operation == JoinOperation::Join || r.operation == JoinOperation::Resume) &&
-        (r.phase == JoinPhase::Reserve || r.phase == JoinPhase::Confirm || r.phase == JoinPhase::Commit) &&
+        IsJoinPhase(r.operation, r.phase) &&
         !r.authenticated_identity.empty() && r.authenticated_identity.size() <= MaxIdentityBytes &&
         !r.request_id.empty() && r.request_id.size() <= MaxRequestIdBytes &&
         !r.carrier_id.empty() && r.carrier_id.size() <= MaxCarrierIdBytes;
@@ -48,7 +52,12 @@ bool BuildTranscript(const JoinRequest& r, std::vector<std::uint8_t>& out) noexc
         out.insert(out.end(), r.client_nonce.begin(), r.client_nonce.end());
         out.insert(out.end(), r.server_nonce.begin(), r.server_nonce.end());
         out.insert(out.end(), r.candidate_binding.begin(), r.candidate_binding.end());
-        return out.size() <= 512;
+        if (out.size() > 512) return false;
+        if (r.phase == JoinPhase::FastResumeHandshake) {
+            out.insert(out.end(), r.client_handshake.begin(), r.client_handshake.end());
+            Put32(out, r.client_handshake_kf);
+        }
+        return true;
     } catch (...) { out.clear(); return false; }
 }
 bool IsZero(const Secret32& value) noexcept {
@@ -122,16 +131,21 @@ bool VerifyJoinProof(const Secret32& credential, const JoinRequest& request) noe
 }
 
 bool ComputeJoinResponseProof(const Secret32& credential, const JoinRequest& request,
-    std::uint64_t server_committed_operation_sequence, Secret32& proof) noexcept {
+    std::uint64_t server_committed_operation_sequence, Secret32& proof,
+    std::uint64_t committed_generation, const SessionId& server_handshake) noexcept {
     std::vector<std::uint8_t> transcript;
     Secret32 temporary{};
-    if (!BuildTranscript(request, transcript)) {
+    if ((IsFastResume(request.phase) && committed_generation <= request.generation) ||
+        !BuildTranscript(request, transcript)) {
         OPENSSL_cleanse(proof.data(), proof.size());
         return false;
     }
     try {
         transcript.insert(transcript.end(), std::begin(ResponseDomain), std::end(ResponseDomain));
         Put64(transcript, server_committed_operation_sequence);
+        if (IsFastResume(request.phase)) Put64(transcript, committed_generation);
+        if (request.phase == JoinPhase::FastResumeHandshake)
+            transcript.insert(transcript.end(), server_handshake.begin(), server_handshake.end());
     } catch (...) {
         OPENSSL_cleanse(proof.data(), proof.size());
         OPENSSL_cleanse(transcript.data(), transcript.size());
@@ -149,10 +163,11 @@ bool ComputeJoinResponseProof(const Secret32& credential, const JoinRequest& req
 }
 
 bool VerifyJoinResponseProof(const Secret32& credential, const JoinRequest& request,
-    std::uint64_t server_committed_operation_sequence, const Secret32& proof) noexcept {
+    std::uint64_t server_committed_operation_sequence, const Secret32& proof,
+    std::uint64_t committed_generation, const SessionId& server_handshake) noexcept {
     Secret32 expected{};
     const bool computed = ComputeJoinResponseProof(credential, request,
-        server_committed_operation_sequence, expected);
+        server_committed_operation_sequence, expected, committed_generation, server_handshake);
     const bool matches = computed && CRYPTO_memcmp(expected.data(), proof.data(), expected.size()) == 0;
     OPENSSL_cleanse(expected.data(), expected.size());
     return matches;
@@ -296,6 +311,54 @@ JoinResult JoinCoordinator::Commit(SessionState& session, const JoinRequest& r,
     tx.final_response.proof = commit_proof;
     OPENSSL_cleanse(commit_proof.data(), commit_proof.size());
     response = tx.final_response;
+    return response.result;
+}
+
+JoinResult JoinCoordinator::CommitFastResume(SessionState& session, const JoinRequest& request,
+    std::uint64_t connection_generation, TimePoint now, JoinResponse& response,
+    std::uint64_t server_committed_operation_sequence,
+    std::uint64_t minimum_peer_committed_operation_sequence,
+    std::uint64_t maximum_peer_committed_operation_sequence, const SessionId& server_handshake) noexcept {
+    response = JoinResponse{};
+    session.Expire(now);
+    const auto snapshot = session.Snapshot();
+    const bool retry = snapshot.id == fast_resume_session_id_ &&
+        request.request_id == fast_resume_request_id_ &&
+        request.generation == fast_resume_requested_generation_ &&
+        snapshot.generation == fast_resume_committed_generation_;
+    if (request.operation != JoinOperation::Resume || !IsFastResume(request.phase) ||
+        snapshot.status != SessionStatus::Suspended || request.session_id != snapshot.id ||
+        request.client_session_id != snapshot.client_session_id ||
+        request.authenticated_identity != session.AuthenticatedIdentity() ||
+        request.generation == 0 || (request.generation != snapshot.generation && !retry) ||
+        snapshot.generation == std::numeric_limits<std::uint64_t>::max() ||
+        request.peer_committed_operation_sequence < minimum_peer_committed_operation_sequence ||
+        request.peer_committed_operation_sequence > maximum_peer_committed_operation_sequence ||
+        !IsZero(request.server_nonce) || IsZero(request.client_nonce) ||
+        IsZero(request.candidate_binding) || !session.Credential().IsSet() ||
+        !VerifyJoinProof(session.Credential().Value(), request)) return response.result;
+
+    std::string request_id;
+    try { request_id = request.request_id; }
+    catch (...) { return response.result = JoinResult::Capacity; }
+    JoinResponse committed;
+    committed.generation = snapshot.generation + 1;
+    committed.server_committed_operation_sequence = server_committed_operation_sequence;
+    committed.server_handshake = server_handshake;
+    if (!ComputeJoinResponseProof(session.Credential().Value(), request,
+        server_committed_operation_sequence, committed.proof, committed.generation, server_handshake) ||
+        !session.BeginResume(request.session_id, snapshot.generation,
+            request.authenticated_identity, request_id, now)) return response.result;
+    if (!session.CommitResume(request_id, request.carrier_id, connection_generation, now)) {
+        session.AbortResume(request_id, now);
+        return response.result;
+    }
+    fast_resume_session_id_ = snapshot.id;
+    fast_resume_request_id_.swap(request_id);
+    fast_resume_requested_generation_ = request.generation;
+    fast_resume_committed_generation_ = committed.generation;
+    committed.result = JoinResult::Committed;
+    response = committed;
     return response.result;
 }
 

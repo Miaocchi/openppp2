@@ -49,6 +49,7 @@ namespace ppp::app::multipath {
         using Protector = ppp::function<bool(const SocketPtr&, const boost::asio::ip::tcp::endpoint&, ppp::coroutines::YieldContext&)>;
         using TransmissionFactory = ppp::function<TransmissionPtr(
             const ppp::configurations::MultipathConfiguration::Path&, const SocketPtr&)>;
+        using Endpoints = std::vector<boost::asio::ip::tcp::endpoint>;
 
         static TransmissionPtr Connect(
             const ContextPtr& context,
@@ -56,6 +57,18 @@ namespace ppp::app::multipath {
             const std::shared_ptr<ppp::configurations::AppConfiguration>& configuration,
             const ppp::configurations::MultipathConfiguration::Path& path,
             const std::shared_ptr<PathAttempt>& attempt,
+            const AddressLeaseAcquire& acquire_address,
+            const Protector& protect,
+            const TransmissionFactory& create_transmission,
+            ppp::coroutines::YieldContext& y) noexcept;
+
+        static TransmissionPtr ConnectResolved(
+            const ContextPtr& context,
+            const StrandPtr& strand,
+            const std::shared_ptr<ppp::configurations::AppConfiguration>& configuration,
+            const ppp::configurations::MultipathConfiguration::Path& path,
+            const std::shared_ptr<PathAttempt>& attempt,
+            Endpoints endpoints,
             const AddressLeaseAcquire& acquire_address,
             const Protector& protect,
             const TransmissionFactory& create_transmission,

@@ -356,9 +356,15 @@ bool MultipathTransmission::ReadSecureRecord(YieldContext& y, std::uint8_t& type
 }
 
 bool MultipathTransmission::ReadAdmissionResponse(YieldContext& y, std::uint8_t& type,
-    std::vector<std::uint8_t>& data) noexcept {
+    std::vector<std::uint8_t>& data, bool allow_binary_reply) noexcept {
     if (role_ != SecureRole::NetworkClientInitiator || !ReadSecureRecord(y, type, data)) return false;
     const bool first = !std::exchange(admission_response_seen_, true);
+    if ((type & BinaryFramingReplyFlag) != 0) {
+        if (!first || !allow_binary_reply || !carrier_ ||
+            !carrier_->EnableAuthenticatedMultipathBinaryFraming()) return false;
+        type &= ~BinaryFramingReplyFlag;
+        return true;
+    }
     if (type != BinaryFramingOffer) return type != BinaryFramingAck;
     const auto configuration = GetConfiguration();
     if (!first || !carrier_ || !configuration || configuration->key.plaintext ||
@@ -368,7 +374,18 @@ bool MultipathTransmission::ReadAdmissionResponse(YieldContext& y, std::uint8_t&
     // it before emitting its first binary record (the actual admission reply).
     return WriteSecureRecord(y, BinaryFramingAck, &BinaryFramingVersion, 1) &&
         carrier_->EnableAuthenticatedMultipathBinaryFraming() &&
-        ReadSecureRecord(y, type, data) && type != BinaryFramingOffer && type != BinaryFramingAck;
+        ReadSecureRecord(y, type, data) && (type & BinaryFramingReplyFlag) == 0 &&
+        type != BinaryFramingOffer && type != BinaryFramingAck;
+}
+
+bool MultipathTransmission::WriteBinaryAdmissionResponse(YieldContext& y, std::uint8_t type,
+    const void* data, std::size_t length) noexcept {
+    const auto configuration = GetConfiguration();
+    return role_ == SecureRole::NetworkServerResponder && configuration && !configuration->key.plaintext &&
+        carrier_ && !carrier_->IsAuthenticatedMultipathBinaryFramingEnabled() &&
+        !application_io_started_.load(std::memory_order_acquire) && (type & BinaryFramingReplyFlag) == 0 &&
+        WriteSecureRecord(y, type | BinaryFramingReplyFlag, data, length) &&
+        carrier_->EnableAuthenticatedMultipathBinaryFraming();
 }
 
 bool MultipathTransmission::NegotiateBinaryFramingServer(YieldContext& y) noexcept {
@@ -625,6 +642,35 @@ bool MultipathTransmission::DispatchControlRecord(std::uint8_t type,
     } catch (...) { return false; }
     try { return handler(type, record); }
     catch (...) { return false; }
+}
+
+Int128 MultipathTransmission::MakeFastResumeClientHandshake() noexcept {
+    if (role_ != SecureRole::NetworkClientInitiator || disposed_ || IsHandshakeComplete() ||
+        application_io_started_ || !IsSecureReady()) return 0;
+    return MakeInnerHandshakeNmux(true);
+}
+
+bool MultipathTransmission::AcceptFastResumeClientHandshake(const Int128& nmux, std::uint32_t peer_kf,
+    Int128& ivv) noexcept {
+    if (role_ != SecureRole::NetworkServerResponder || disposed_ || IsHandshakeComplete() ||
+        application_io_started_ || !IsSecureReady() || (nmux & 1) == 0) return false;
+    bool supports = false, enabled = false;
+    if (!TransportAuthHandshakeCapabilityCodec::DecodeClientNmux(nmux, supports, enabled) ||
+        !ValidateInnerHandshakeFlags(nmux, true)) return false;
+    if (peer_kf != static_cast<std::uint32_t>(GetConfiguration()->key.kf)) {
+        ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::ObfuscationFlagsMismatch);
+        return false;
+    }
+    ivv = MakeInnerHandshakeIvv();
+    return ivv != 0 && CompleteInnerHandshake(ivv, supports, enabled);
+}
+
+bool MultipathTransmission::AcceptFastResumeServerHandshake(const Int128& ivv) noexcept {
+    if (role_ != SecureRole::NetworkClientInitiator || disposed_ || IsHandshakeComplete() ||
+        application_io_started_ || !IsSecureReady() || ivv == 0) return false;
+    bool supports = false, enabled = false;
+    return TransportAuthHandshakeCapabilityCodec::DecodeServerIvv(ivv, supports, enabled) &&
+        CompleteInnerHandshake(ivv, supports, enabled);
 }
 
 Int128 MultipathTransmission::HandshakeClient(YieldContext& y, bool& mux) noexcept {

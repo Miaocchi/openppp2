@@ -44,6 +44,8 @@ struct SessionTicket final {
     std::uint64_t generation = 0;
     CleansedSecret credential;
     Duration grace{};
+    bool fast_resume = false;
+    bool fast_resume_handshake = false;
     SessionTicket() noexcept = default;
     SessionTicket(const SessionTicket&) = delete;
     SessionTicket& operator=(const SessionTicket&) = delete;

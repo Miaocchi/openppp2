@@ -338,6 +338,11 @@ namespace ppp {
             Int128                                                                                  InternalHandshakeClient(YieldContext& y, bool& mux) noexcept;
             /** @brief Executes core server handshake steps. */
             bool                                                                                    InternalHandshakeServer(YieldContext& y, const Int128& session_id, bool mux) noexcept;
+            Int128 MakeInnerHandshakeNmux(bool mux) noexcept;
+            Int128 MakeInnerHandshakeIvv() noexcept;
+            bool ValidateInnerHandshakeFlags(const Int128& nmux, bool require_canary) noexcept;
+            bool CompleteInnerHandshake(const Int128& ivv, bool peer_supports_transport_auth_v1,
+                bool peer_enables_transport_auth_v1) noexcept;
             /** Called by the multipath adapter at an authenticated admission record boundary. */
             bool                                                                                    EnableAuthenticatedMultipathBinaryFraming() noexcept;
 

@@ -128,7 +128,9 @@ bool Same(const wire::CreateRequest& a, const wire::CreateRequest& b) {
 bool Same(const wire::CreateResponse& a, const wire::CreateResponse& b) {
     return a.result == b.result && a.client_session_id == b.client_session_id &&
         a.session_id == b.session_id && a.generation == b.generation &&
-        a.credential == b.credential && a.grace_ms == b.grace_ms && a.failover == b.failover;
+        a.credential == b.credential && a.grace_ms == b.grace_ms &&
+        a.failover == b.failover && a.fast_resume == b.fast_resume &&
+        a.fast_resume_handshake == b.fast_resume_handshake;
 }
 bool Same(const mp::JoinRequest& a, const mp::JoinRequest& b) {
     return a.operation == b.operation && a.phase == b.phase &&
@@ -137,12 +139,14 @@ bool Same(const mp::JoinRequest& a, const mp::JoinRequest& b) {
         a.session_id == b.session_id && a.generation == b.generation &&
         a.peer_committed_operation_sequence == b.peer_committed_operation_sequence &&
         a.client_nonce == b.client_nonce && a.server_nonce == b.server_nonce &&
-        a.candidate_binding == b.candidate_binding && a.proof == b.proof;
+        a.candidate_binding == b.candidate_binding && a.proof == b.proof &&
+        a.client_handshake == b.client_handshake && a.client_handshake_kf == b.client_handshake_kf;
 }
 bool Same(const mp::JoinResponse& a, const mp::JoinResponse& b) {
     return a.result == b.result && a.server_nonce == b.server_nonce &&
         a.proof == b.proof && a.generation == b.generation &&
-        a.server_committed_operation_sequence == b.server_committed_operation_sequence;
+        a.server_committed_operation_sequence == b.server_committed_operation_sequence &&
+        a.server_handshake == b.server_handshake;
 }
 bool Same(const wire::QueryRequest& a, const wire::QueryRequest& b) {
     return a.operation == b.operation && a.authenticated_identity == b.authenticated_identity &&
@@ -164,6 +168,59 @@ bool Same(const mp::ControlMessage& a, const mp::ControlMessage& b) {
 }
 }
 
+BOOST_AUTO_TEST_CASE(fast_resume_negotiation_preserves_legacy_create_response_encoding) {
+    auto response = CreateResponseValue();
+    std::vector<std::uint8_t> legacy;
+    BOOST_REQUIRE(wire::EncodeCreateResponse(response, legacy));
+    BOOST_TEST(legacy.back() == 1);
+    response.fast_resume = true;
+    auto extended = RoundTrip(response, wire::EncodeCreateResponse, wire::DecodeCreateResponse,
+        [](const auto& a, const auto& b) { return Same(a, b); });
+    BOOST_TEST(extended.back() == 3);
+    extended.back() = legacy.back();
+    BOOST_CHECK(extended == legacy);
+    extended.back() = 4;
+    BOOST_CHECK(!wire::DecodeCreateResponse(extended.data(), extended.size(), response));
+
+    wire::QueryResponse query;
+    query.create = response;
+    RoundTrip(query, wire::EncodeQueryResponse, wire::DecodeQueryResponse,
+        [](const auto& a, const auto& b) { return Same(a, b); });
+
+    auto request = JoinRequestValue();
+    request.phase = mp::JoinPhase::FastResume;
+    request.server_nonce.fill(0);
+    auto bytes = RoundTrip(request, wire::EncodeJoinRequest, wire::DecodeJoinRequest,
+        [](const auto& a, const auto& b) { return Same(a, b); });
+    bytes[21] = static_cast<std::uint8_t>(mp::JoinOperation::Join);
+    BOOST_CHECK(!wire::DecodeJoinRequest(bytes.data(), bytes.size(), request));
+    request.operation = mp::JoinOperation::Join;
+    BOOST_CHECK(!wire::EncodeJoinRequest(request, bytes));
+}
+
+BOOST_AUTO_TEST_CASE(fast_resume_with_inner_handshake_uses_negotiated_wire_fields) {
+    auto create = CreateResponseValue();
+    create.fast_resume = create.fast_resume_handshake = true;
+    const auto create_bytes = RoundTrip(create, wire::EncodeCreateResponse, wire::DecodeCreateResponse,
+        [](const auto& a, const auto& b) { return Same(a, b); });
+    BOOST_TEST(create_bytes.back() == 7);
+    auto request = JoinRequestValue();
+    request.phase = mp::JoinPhase::FastResumeHandshake;
+    request.server_nonce.fill(0);
+    request.client_handshake = Filled<16>(7);
+    request.client_handshake_kf = 0x12345678;
+    RoundTrip(request, wire::EncodeJoinRequest, wire::DecodeJoinRequest,
+        [](const auto& a, const auto& b) { return Same(a, b); });
+
+    auto response = JoinResponseValue();
+    response.server_handshake = Filled<16>(17);
+    const auto bytes = RoundTrip(response,
+        [](const auto& value, auto& output) { return wire::EncodeJoinResponse(value, output, true); },
+        [](const auto* data, auto size, auto& value) { return wire::DecodeJoinResponse(data, size, value, true); },
+        [](const auto& a, const auto& b) { return Same(a, b); });
+    BOOST_CHECK(!wire::DecodeJoinResponse(bytes.data(), bytes.size(), response));
+}
+
 BOOST_AUTO_TEST_CASE(all_create_join_and_query_messages_round_trip_and_reject_truncation) {
     const auto create_request = CreateRequestValue();
     const auto create_request_bytes = RoundTrip(create_request, wire::EncodeCreateRequest,
@@ -178,8 +235,10 @@ BOOST_AUTO_TEST_CASE(all_create_join_and_query_messages_round_trip_and_reject_tr
         wire::DecodeJoinRequest, [](const auto& a, const auto& b) { return Same(a, b); });
 
     const auto join_response = JoinResponseValue();
-    const auto join_response_bytes = RoundTrip(join_response, wire::EncodeJoinResponse,
-        wire::DecodeJoinResponse, [](const auto& a, const auto& b) { return Same(a, b); });
+    const auto join_response_bytes = RoundTrip(join_response,
+        [](const auto& value, auto& bytes) { return wire::EncodeJoinResponse(value, bytes); },
+        [](const auto* data, auto size, auto& value) { return wire::DecodeJoinResponse(data, size, value); },
+        [](const auto& a, const auto& b) { return Same(a, b); });
 
     const auto query_request = QueryRequestValue();
     const auto query_request_bytes = RoundTrip(query_request, wire::EncodeQueryRequest,
