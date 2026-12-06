@@ -207,6 +207,7 @@ namespace ppp {
                 typedef std::shared_ptr<VirtualEthernetExchanger>       VirtualEthernetExchangerPtr;
                 typedef ppp::unordered_map<Int128,
                     VirtualEthernetExchangerPtr>                        VirtualEthernetExchangerTable;
+                struct MultipathSessionEntry;
                 struct MultipathCarrierRegistration final {
                     ppp::string                                          carrier_id;
                     std::uint64_t                                        session_generation = 0;
@@ -214,6 +215,7 @@ namespace ppp {
                     bool                                                  failover = false;
                     bool                                                  resume = false;
                     bool                                                  notify_carrier_leave = true;
+                    std::weak_ptr<MultipathSessionEntry>                   session;
                 };
                 struct MultipathSessionEntry final {
                     ~MultipathSessionEntry() noexcept;
@@ -233,6 +235,7 @@ namespace ppp {
                     std::uint64_t                                        next_connection_generation = 0;
                     std::uint64_t                                        next_control_operation_sequence = 0;
                     bool                                                  exchanger_claimed = false;
+                    std::weak_ptr<VirtualEthernetExchanger>                exchanger; // Guarded by syncobj_.
                     std::map<ppp::string, Carrier>                        carriers;
                     std::map<ppp::string, MultipathCarrierRegistration>   committed_requests;
                     std::map<ppp::string, ppp::app::multipath::Secret32> committed_candidate_bindings;

@@ -67,6 +67,8 @@ public:
     std::shared_ptr<ITransmission> CreateMuxSubchannel() noexcept;
     bool SetControlRecordHandler(const ControlRecordHandler& handler) noexcept;
     void ClearControlRecordHandler() noexcept;
+    void LogReceiveState(const char* reason) const noexcept;
+    bool HasRecentMuxReceive(std::uint64_t max_age) noexcept override;
 
     // Used during authenticated FastResume admission, before starting the application pump.
     Int128 MakeFastResumeClientHandshake() noexcept;
@@ -119,6 +121,7 @@ private:
         std::uint8_t type, const AsynchronousWriteBytesCallback& cb) noexcept;
     bool SubmitSealedRecord(std::uint8_t type, const std::uint8_t* data,
         std::size_t length, const AsynchronousWriteCallback& callback) noexcept;
+    void LogMainRecordState(const char* reason) const noexcept;
 
     struct LogicalChannel final {
         std::deque<std::vector<std::uint8_t>> records;
@@ -127,6 +130,7 @@ private:
         std::size_t plaintext_offset = 0;
         YieldContext::Anchor waiter;
         YieldContext::Anchor pump_waiter;
+        std::uint64_t last_record_ms = 0;
         bool closed = false;
         bool reading = false;
     };
@@ -143,6 +147,13 @@ private:
     std::vector<std::uint8_t> read_plaintext_;
     std::size_t read_plaintext_offset_ = 0;
     mutable std::mutex secure_mutex_;
+    // One-based record numbers, retained across secure_.Clear() for teardown logs.
+    std::uint64_t sealed_records_ = 0;
+    std::uint64_t opened_records_ = 0;
+    std::uint64_t main_rx_record_ = 0;
+    std::uint64_t main_tx_sealed_ = 0;
+    std::uint64_t main_tx_accepted_ = 0;
+    std::atomic<std::uint64_t> main_tx_completed_{0};
     mutable std::mutex record_write_mutex_;
     std::atomic_bool reader_active_{false};
     std::atomic_bool application_io_started_{false};

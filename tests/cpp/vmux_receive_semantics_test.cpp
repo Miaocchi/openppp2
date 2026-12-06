@@ -77,6 +77,17 @@ struct vmux_net_test_access {
         return RunOnStrand(mux, [&]() { return mux.session_reorder_bytes_; });
     }
 
+    static bool AckTracks(vmux_net& mux, std::uint32_t cid, std::uint32_t seq) {
+        return RunOnStrand(mux, [&]() {
+            auto tracker = mux.ack_trackers_.find(cid);
+            if (tracker == mux.ack_trackers_.end()) return false;
+            const auto& ranges = tracker->second.ranges();
+            return std::any_of(ranges.begin(), ranges.end(), [seq](const auto& range) {
+                return range.start <= seq && seq <= range.end;
+            });
+        });
+    }
+
     static std::size_t SktCount(vmux_net& mux) {
         return RunOnStrand(mux, [&]() { return mux.skts_.size(); });
     }
@@ -516,6 +527,10 @@ struct vmux_net_test_access {
         RunOnStrandVoid(mux, [&]() { mux.on_link_exit(link, reason); });
     }
 
+    static void ExpireCarrierResumeWindow(vmux_net& mux) {
+        RunOnStrandVoid(mux, [&]() { mux.carrier_resume_deadline_ms_.store(mux.now_tick()); });
+    }
+
     static std::size_t LiveCarriers(vmux_net& mux) {
         return RunOnStrand(mux, [&]() { return mux.count_live_carriers(nullptr); });
     }
@@ -766,6 +781,13 @@ struct vmux_net_test_access {
         });
     }
 
+    static bool PostCoupledPush(vmux_net& mux, std::uint32_t cid,
+        const vmux_net::PostInternalAsynchronousCallback& callback) {
+        return RunOnStrand(mux, [&]() {
+            return mux.post_internal(vmux_net::cmd_push, "A", 1, cid, false, callback);
+        });
+    }
+
     static void SetRtxWindow(vmux_net& mux, std::size_t bytes) {
         RunOnStrandVoid(mux, [&]() { mux.rtx_cap_bytes_ = bytes; });
     }
@@ -812,6 +834,15 @@ struct vmux_net_test_access {
             h->cmd = static_cast<std::uint8_t>(vmux_net::cmd_ack);
             vmux_net::PostInternalAsynchronousCallback callback;
             return mux.post_internal(buf, static_cast<int>(sizeof(vmux_net::vmux_hdr)), false, callback);
+        });
+    }
+
+    static void FlushAck(vmux_net& mux, std::uint32_t cid, std::uint32_t seq,
+        bool new_data) {
+        RunOnStrandVoid(mux, [&]() {
+            const auto now = mux.now_tick();
+            if (new_data) mux.note_ack_pending(cid, seq, now);
+            mux.maybe_send_ack(now, true);
         });
     }
 
@@ -920,11 +951,11 @@ private:
     std::shared_ptr<vmux::vmux_net> mux_;
 };
 
-ScopedMux MakeMux(bool acceleration = false) {
+ScopedMux MakeMux(bool acceleration = false, std::uint16_t connections = 1) {
     auto context = std::make_shared<boost::asio::io_context>();
     auto strand = std::make_shared<Executors::Strand>(context->get_executor());
     auto mux = ppp::make_shared_object<vmux::vmux_net>(
-        context, strand, 1, true, acceleration, vmux::vmux_net::mux_mode_balance);
+        context, strand, connections, true, acceleration, vmux::vmux_net::mux_mode_balance);
     Require(static_cast<bool>(mux), "vmux allocation failed");
     auto cfg = ppp::make_shared_object<ppp::configurations::AppConfiguration>();
     Require(static_cast<bool>(cfg), "cfg allocation failed");
@@ -1495,6 +1526,24 @@ void TestSessionReorderCapResetsFlow() {
     Require(vmux::vmux_net_test_access::SessionReorderBytes(*mux) <= 80, "session reorder bounded by hard cap");
 }
 
+void TestDroppedFlowFrameDoesNotReleasePeerSendCredit() {
+    using Access = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    Access::ConfigureFlowV2(*mux, 1024, 1000, 16);
+    Access::EnableFlowReliability(*mux);
+    auto skt = Access::InstallQueueOnlySkt(mux, 7);
+    const char payload[32] = {};
+    Require(Access::InjectPush(*mux, 7, 2, payload, sizeof(payload), 5000),
+        "future frame exceeds the session reorder hard limit");
+    Require(Access::SessionReorderBytes(*mux) == 0 && !Access::AckTracks(*mux, 7, 2),
+        "a dropped frame must stay outstanding on the sender");
+    Require(Access::InjectPush(*mux, 7, 1, payload, 1, 5001), "deliver the missing prefix");
+    Require(Access::InjectPush(*mux, 7, 2, payload, sizeof(payload), 5002),
+        "retry becomes admissible in order");
+    Require(Access::AckTracks(*mux, 7, 2) && Access::QueuedRxBytes(*skt) == 33,
+        "retry is delivered before release of peer send credit");
+}
+
 void TestMaxOpenFlowsEnforced() {
     auto mux = MakeMux();
     vmux::vmux_net_test_access::ConfigureFlowV2(*mux, 1024, 1000, 0, /*max_open*/ 1);
@@ -1704,6 +1753,36 @@ void TestLinkExitClosesWhenLast() {
     vmux::vmux_net_test_access::OnLinkExit(*mux, only, "last");
     DrainContext(mux);
     Require(vmux::vmux_net_test_access::IsDisposed(*mux), "last carrier closes session");
+}
+
+void TestLastCarrierResumeRetainsFlowUntilDeadline() {
+    using Access = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    mux->set_carrier_resume_policy(true, 30000);
+    Access::ConfigureFlowV2(*mux, 1024, 1);
+    auto skt = Access::InstallQueueOnlySkt(mux, 7);
+    auto link = Access::MakeDeadLink(true);
+    Access::AttachLink(*mux, link);
+    const auto now = mux->now_tick();
+    Require(Access::InjectPush(*mux, 7, 1, "A", 1, now - 10), "initial frame");
+    Require(Access::InjectPush(*mux, 7, 3, "C", 1, now - 10), "buffered frame after gap");
+
+    Access::OnLinkExit(*mux, link, "test");
+    mux->get_context()->restart();
+    Require(mux->update(), "maintenance scheduled during outage");
+    DrainContext(mux);
+    Require(!Access::IsDisposed(*mux), "last carrier loss retains the session");
+    Require(Access::FlowExists(*mux, 7), "gap can still be repaired during resume");
+    Require(Access::QueuedRx(*skt) == 1, "outage must not deliver past the gap");
+
+    Access::ExpireCarrierResumeWindow(*mux);
+    auto failed_replacement = Access::MakeDeadLink(false);
+    Access::AttachLink(*mux, failed_replacement);
+    Access::OnLinkExit(*mux, failed_replacement, "test retry");
+    mux->get_context()->restart();
+    Require(mux->update(), "maintenance scheduled after deadline");
+    DrainContext(mux);
+    Require(Access::IsDisposed(*mux), "unrecovered session closes at the deadline");
 }
 
 void TestLinkByteCreditHighWater() {
@@ -2005,6 +2084,7 @@ public:
     unsigned encoded_writes = 0;
     bool hold_write = false;
     AsynchronousWriteCallback pending_write;
+    bool write_ok = true;
 
     bool ShiftToScheduler() noexcept override { return false; }
     boost::asio::ip::tcp::endpoint GetRemoteEndPoint() noexcept override { return {}; }
@@ -2023,7 +2103,7 @@ public:
             pending_write = cb;
         }
         else {
-            cb(true);
+            cb(write_ok);
         }
         return true;
     }
@@ -2327,7 +2407,117 @@ void TestIntentCarrierRecoveryAndDuplicateDelivery() {
     DrainContext(sender);
     Require(!first->exited_ && first->connection->IsLinked(),
         "do not replace a primary subchannel that shares the control transport");
+}
 
+void TestCarrierLossReplaysLastAckWithoutNewData() {
+    using Access = vmux::vmux_net_test_access;
+    auto receiver = MakeMux(), sender = MakeMux();
+    Access::ConfigureFlowV2(*receiver, 65536, 1000);
+    Access::ConfigureFlowV2(*sender, 65536, 1000);
+    Access::EnableFlowReliability(*receiver);
+    Access::EnableFlowReliability(*sender);
+    receiver->set_multipath_scheduler_policy(true, true);
+    auto attach = [&](std::uint16_t id) {
+        auto link = Access::MakeDeadLink(true);
+        link->id_ = id;
+        auto carrier = std::make_shared<SchedulerTestTransport>();
+        auto wire = std::make_shared<CaptureTransmission>(
+            receiver->get_context(), receiver->get_strand(), receiver->AppConfiguration);
+        carrier->transmission = wire;
+        link->connection = carrier;
+        Access::AttachLink(*receiver, link);
+        return std::make_pair(link, wire);
+    };
+    const auto [primary, lost_wire] = attach(1);
+    const auto [backup, backup_wire] = attach(2);
+    constexpr std::uint32_t cid = 7;
+    Require(Access::TrackSentFlow(*sender, cid, 1, 41, sender->now_tick(), 1), "retain peer data");
+    Access::FlushAck(*receiver, cid, 1, true);
+    DrainContext(receiver);
+    Require(lost_wire->frames.size() == 1 && backup_wire->frames.empty(), "initial ACK used the primary");
+
+    backup->last_active_.store(receiver->now_tick(), std::memory_order_release);
+    Access::FlushAck(*receiver, cid, 1, true);
+    DrainContext(receiver);
+    Require(lost_wire->frames.size() == 1 && backup_wire->frames.size() == 1,
+        "ACK follows recent ingress while the primary is still linked");
+    Require(Access::PickLink(*receiver, 1024) == primary, "ACK does not change the data preference");
+
+    Access::OnLinkExit(*receiver, primary, "test");
+    Access::FlushAck(*receiver, cid, 1, false);
+    DrainContext(receiver);
+    Require(backup_wire->frames.size() == 2, "replay ACK without waiting for new payload");
+    Access::Deliver(*sender, {backup_wire->frames.back()});
+    Require(Access::RtxBytes(*sender) == 0, "replayed ACK releases peer send credit");
+}
+
+void TestCoupledWriteSurvivesLastCarrierFailure() {
+    using Access = vmux::vmux_net_test_access;
+    auto sender = MakeMux();
+    Access::ConfigureFlowV2(*sender, 65536, 1000);
+    Access::EnableFlowReliability(*sender);
+    sender->set_carrier_resume_policy(true, 30000);
+    auto attach = [&](bool write_ok) {
+        auto link = Access::MakeDeadLink(true);
+        link->id_ = 1;
+        auto carrier = std::make_shared<SchedulerTestTransport>();
+        auto wire = std::make_shared<CaptureTransmission>(
+            sender->get_context(), sender->get_strand(), sender->AppConfiguration);
+        wire->write_ok = write_ok;
+        carrier->transmission = wire;
+        link->connection = carrier;
+        Access::AttachLink(*sender, link);
+        return wire;
+    };
+
+    auto failed = attach(false);
+    int completion_calls = 0;
+    bool accepted = false;
+    Require(Access::PostCoupledPush(*sender, 7, [&](bool ok) {
+        ++completion_calls;
+        accepted = ok;
+        return ok;
+    }), "post coupled data write");
+    DrainContext(sender);
+    Require(completion_calls == 1 && accepted, "retained frame keeps the read pump alive");
+    Require(Access::PendingRtx(*sender) == 1, "failed carrier leaves the original frame queued for replay");
+
+    auto replacement = attach(true);
+    Require(Access::ProcessTxAll(*sender), "replay on replacement carrier");
+    DrainContext(sender);
+    Require(failed->frames.size() == 1 && replacement->frames.size() == 1, "one original and one replay");
+    const auto& original = failed->frames.front();
+    const auto& replay = replacement->frames.front();
+    Require(original.length == replay.length &&
+        std::memcmp(original.buffer.get(), replay.buffer.get(), original.length) == 0,
+        "replay keeps the original frame bytes and sequence");
+    Require(completion_calls == 1, "replay does not notify the read pump twice");
+}
+
+void TestWriteCreditIncludesWritesPostedToCarrier() {
+    using Access = vmux::vmux_net_test_access;
+    auto sender = MakeMux();
+    auto link = Access::MakeDeadLink(true);
+    link->id_ = 1;
+    auto carrier = std::make_shared<SchedulerTestTransport>();
+    auto wire = std::make_shared<CaptureTransmission>(sender->get_context(), sender->get_strand(), sender->AppConfiguration);
+    wire->SetMaxPendingItems(1);
+    carrier->transmission = wire;
+    link->connection = carrier;
+    Access::AttachLink(*sender, link);
+
+    const auto posted = link->drain_.BeginWrite();
+    Require(static_cast<bool>(posted) && wire->GetPendingItems() == 0,
+        "posted write has not reached the transmission queue");
+    Access::EmplaceDataFrame(*sender, 7, 32);
+    Require(Access::ProcessTxAll(*sender), "keep frame queued while write credit is exhausted");
+    DrainContext(sender);
+    Require(wire->frames.empty(), "posted write reserves the last queue item");
+
+    Require(link->drain_.CompleteWrite(posted), "return the reserved item");
+    Require(Access::ProcessTxAll(*sender), "retry with write credit");
+    DrainContext(sender);
+    Require(wire->frames.size() == 1, "send the waiting frame exactly once");
 }
 
 void TestChurnRepairPrecedesFreshDataOnReturnedCredit() {
@@ -2453,6 +2643,47 @@ void TestMultipathSchedulerUsesPeerOutstandingAndFailoverCredit() {
     fast_transport->linked = false;
     Require(vmux::vmux_net_test_access::PickLink(*mux, 1024) == slow,
         "failover switches when the primary is no longer linked");
+}
+
+void TestFailoverKeepsSurvivorWhenPrimaryRejoins() {
+    using Access = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    mux->set_multipath_scheduler_policy(true, true);
+    auto attach = [&](std::uint16_t id, std::uint64_t generation) {
+        auto link = Access::MakeDeadLink(true);
+        link->id_ = id;
+        link->generation_ = generation;
+        link->connection = std::make_shared<SchedulerTestTransport>();
+        Access::AttachLink(*mux, link);
+        return link;
+    };
+    auto primary = attach(1, 1);
+    auto backup = attach(2, 2);
+    Require(Access::PickLink(*mux, 1024) == primary, "initial selection prefers primary");
+
+    Access::OnLinkExit(*mux, primary, "test");
+    auto replacement = attach(1, 3);
+    Require(Access::PickLink(*mux, 1024) == backup,
+        "survivor wins even if the primary reused its ID before the next send");
+    Access::SetQueuedBytes(backup, PPP_MUX_LINK_BYTE_HIGH_WATER);
+    Require(!Access::PickLink(*mux, 1024),
+        "backpressure on the selected survivor does not trigger failback");
+    Access::SetQueuedBytes(backup, 0);
+    Require(Access::PickLink(*mux, 1024) == backup,
+        "returned credit resumes the survivor");
+
+    Access::OnLinkExit(*mux, backup, "test");
+    Require(Access::PickLink(*mux, 1024) == replacement,
+        "the rejoined primary is available when the survivor exits");
+}
+
+void TestFailoverCanStartBeforeStandbyJoins() {
+    auto mux = MakeMux(false, 2);
+    mux->set_multipath_scheduler_policy(true, true);
+    Require(mux->get_pool_floor() == 2, "an older peer still uses the negotiated full floor");
+    mux->enable_lazy_pool();
+    Require(mux->get_pool_floor() == 1, "one carrier can establish the VMUX session");
+    Require(mux->get_pool_target() == 2, "failover refills the standby in the background");
 }
 
 void TestGracefulShrinkOrphansProtocolOutstandingBeforeIdReuse() {
@@ -2740,7 +2971,12 @@ int main() {
         }
         TestMultipathSchedulerUsesPeerOutstandingAndFailoverCredit();
         TestAcceleratedCarrierWriteCredit();
+        TestFailoverKeepsSurvivorWhenPrimaryRejoins();
+        TestFailoverCanStartBeforeStandbyJoins();
         TestGracefulShrinkOrphansProtocolOutstandingBeforeIdReuse();
+        TestWriteCreditIncludesWritesPostedToCarrier();
+        TestCoupledWriteSurvivesLastCarrierFailure();
+        TestCarrierLossReplaysLastAckWithoutNewData();
         TestChurnRepairPrecedesFreshDataOnReturnedCredit();
         TestLateAckAfterShrinkDoesNotUpdateReplacementLinkMetrics();
         TestPathRuntimeStatsAggregateCarriersByStablePathId();
@@ -2767,7 +3003,7 @@ int main() {
         TestFastRetransmitOffByDefaultIgnoresDupAckHoles();
         TestFirstFastRetryUsesTheOriginalCarrierFeedbackTime();
         TestFastRetryBudgetExpiresOnlyAfterDistinctAttempts();
-TestIntentBandwidthFallbackReservesPrimaryLatencyPath();
+        TestIntentBandwidthFallbackReservesPrimaryLatencyPath();
         TestReliableFlowWriteFailurePreservesRetainedPayload();
         TestBulkRepairDoesNotBlockInteractiveFlow();
         TestIntentCarrierRecoveryAndDuplicateDelivery();
@@ -2780,6 +3016,7 @@ TestIntentBandwidthFallbackReservesPrimaryLatencyPath();
         TestUnknownCidDoesNotGrowFlowsUnbounded();
         TestInitiatorOpenBarrierBlocksPush();
         TestSessionReorderCapResetsFlow();
+        TestDroppedFlowFrameDoesNotReleasePeerSendCredit();
         TestMaxOpenFlowsEnforced();
         TestCtrlBudgetDoesNotDrainAll();
         TestCtrlSendFailureKeepsFrameAndSession();
@@ -2792,6 +3029,7 @@ TestIntentBandwidthFallbackReservesPrimaryLatencyPath();
         TestFlowV2TxFlowOverflowResetsOnlyThatFlow();
         TestLinkExitIsolatesWhenOthersLive();
         TestLinkExitClosesWhenLast();
+        TestLastCarrierResumeRetainsFlowUntilDeadline();
         TestExitedCarrierIsNotListedAgain();
         TestDuplicateLinkExitIsIgnored();
         TestLateCallsAfterSessionCloseAreHarmless();

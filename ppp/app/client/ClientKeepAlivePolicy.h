@@ -46,11 +46,13 @@ public:
         bool immediately,
         bool has_transport,
         bool defer_for_child_links,
-        std::uint64_t stale_timeout) noexcept {
+        std::uint64_t stale_timeout,
+        bool mux_receive_recent = false) noexcept {
         if (!active_ || !has_transport) {
             return ClientKeepAliveAction::None;
         }
-        if (now >= last_packet_at_ + stale_timeout) {
+        if (now >= last_packet_at_ + stale_timeout &&
+            (!mux_receive_recent || now - last_packet_at_ >= 2 * stale_timeout)) {
             if (defer_for_child_links) {
                 last_packet_at_ = now;
                 return ClientKeepAliveAction::DeferForChildLinks;

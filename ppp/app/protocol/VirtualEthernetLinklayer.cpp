@@ -948,10 +948,16 @@ namespace ppp {
                     std::min(configuration->tcp.connect.timeout << 1, configuration->tcp.inactive.timeout));
                 const int max_timeout_ms = max_timeout_sec * MILLISECONDS_TO_SECONDS;
 
-                uint64_t deadline = last_ + static_cast<uint64_t>(max_timeout_ms + EXTRA_FAULT_TOLERANT_TIME);
+                const auto idle_timeout = static_cast<uint64_t>(max_timeout_ms + EXTRA_FAULT_TOLERANT_TIME);
+                const uint64_t deadline = last_ + idle_timeout;
                 if (now >= deadline) {
-                    ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SocketTimeout);
-                    return false;   // idle timeout exceeded -> dead connection
+                    // Main and VMUX records share the same authenticated stream.
+                    // Give queued main records one more interval while VMUX advances.
+                    if (!transmission || now - deadline >= idle_timeout ||
+                        !transmission->HasRecentMuxReceive(EXTRA_FAULT_TOLERANT_TIME)) {
+                        ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SocketTimeout);
+                        return false;
+                    }
                 }
 
                 uint64_t next_ka = next_ka_;

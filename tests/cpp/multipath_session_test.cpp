@@ -182,6 +182,67 @@ BOOST_AUTO_TEST_CASE(fast_resume_inner_handshake_fields_are_covered_by_both_proo
     BOOST_CHECK(!mp::VerifyJoinResponseProof(ticket.credential.Value(), request, 0, response.proof, 2, ivv));
 }
 
+BOOST_AUTO_TEST_CASE(primary_replacement_joins_while_child_keeps_session_active) {
+    mp::SessionState session;
+    auto ticket = Create(session, T(0));
+    BOOST_REQUIRE(session.OnCarrierJoined("primary", ticket.generation, 1, T(1)));
+    BOOST_REQUIRE(session.OnCarrierJoined("child", ticket.generation, 2, T(2)));
+    BOOST_REQUIRE(session.OnCarrierLeft("primary", ticket.generation, 1, T(3)));
+
+    mp::JoinCoordinator joins;
+    auto resume = MakeRequest(ticket, mp::JoinOperation::Resume, "resume", "replacement", 3);
+    mp::JoinResponse response;
+    BOOST_CHECK(joins.Reserve(session, resume, T(4), response) == mp::JoinResult::Rejected);
+
+    auto replacement = MakeRequest(ticket, mp::JoinOperation::Join, "join", "replacement", 4);
+    BOOST_REQUIRE(joins.Reserve(session, replacement, T(5), response) == mp::JoinResult::Accepted);
+    replacement.phase = mp::JoinPhase::Confirm;
+    replacement.server_nonce = response.server_nonce;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), replacement, replacement.proof));
+    BOOST_REQUIRE(joins.Confirm(session, replacement, T(6), response) == mp::JoinResult::Accepted);
+    replacement.phase = mp::JoinPhase::Commit;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), replacement, replacement.proof));
+    BOOST_REQUIRE(joins.Commit(session, replacement, 3, T(7), response) == mp::JoinResult::Committed);
+    BOOST_TEST(session.Snapshot().carrier_count == 2u);
+    BOOST_TEST(session.Snapshot().generation == ticket.generation);
+}
+
+BOOST_AUTO_TEST_CASE(join_commit_reports_session_transition_after_last_carrier_leaves) {
+    mp::SessionState session;
+    auto ticket = Create(session, T(0));
+    BOOST_REQUIRE(session.OnCarrierJoined("primary", ticket.generation, 1, T(1)));
+    mp::JoinCoordinator joins;
+    auto request = MakeRequest(ticket, mp::JoinOperation::Join, "join", "replacement", 4);
+    mp::JoinResponse response;
+    BOOST_REQUIRE(joins.Reserve(session, request, T(2), response) == mp::JoinResult::Accepted);
+    request.phase = mp::JoinPhase::Confirm;
+    request.server_nonce = response.server_nonce;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), request, request.proof));
+    BOOST_REQUIRE(joins.Confirm(session, request, T(3), response) == mp::JoinResult::Accepted);
+
+    BOOST_REQUIRE(session.OnCarrierLeft("primary", ticket.generation, 1, T(4)));
+    request.phase = mp::JoinPhase::Commit;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), request, request.proof));
+    const char* reason = nullptr;
+    BOOST_CHECK(joins.Commit(session, request, 2, T(5), response, nullptr, &reason) ==
+        mp::JoinResult::Rejected);
+    BOOST_REQUIRE(reason);
+    BOOST_TEST(std::string(reason) == "session_transition");
+    BOOST_CHECK(session.Snapshot().status == mp::SessionStatus::Suspended);
+
+    auto resume = MakeRequest(ticket, mp::JoinOperation::Resume, "resume", "new-carrier", 5);
+    BOOST_REQUIRE(joins.Reserve(session, resume, T(6), response) == mp::JoinResult::Accepted);
+    resume.phase = mp::JoinPhase::Confirm;
+    resume.server_nonce = response.server_nonce;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), resume, resume.proof));
+    BOOST_REQUIRE(joins.Confirm(session, resume, T(7), response) == mp::JoinResult::Accepted);
+    resume.phase = mp::JoinPhase::Commit;
+    BOOST_REQUIRE(mp::ComputeJoinProof(ticket.credential.Value(), resume, resume.proof));
+    BOOST_REQUIRE(joins.Commit(session, resume, 3, T(8), response) == mp::JoinResult::Committed);
+    BOOST_TEST(session.Snapshot().generation == ticket.generation + 1);
+    BOOST_TEST(session.Snapshot().carrier_count == 1u);
+}
+
 BOOST_AUTO_TEST_CASE(join_reserve_confirm_commit_and_lost_final_ack_are_idempotent) {
     mp::SessionState session;
     auto ticket = Create(session, T(0));

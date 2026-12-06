@@ -220,8 +220,9 @@ sudo ./ppp --mode=client --config=./client.json
 
 - `transport-auth.keys[].secret-file` 必须在两端存在、内容相同且为 32 字节密钥；必须恰好有一个 `active` key。多路径开启时缺少活跃传输认证密钥会导致配置加载失败。
 - `client.multipath.max_connections` 是客户端所有 paths 的连接总上限；每个 path 的 `connections` 之和不能超过它。客户端最多配置 8 个 path，每个 path 的 `connections` 为 `1..32`。
-- `adaptive` 会根据链路状态选择并分配业务流量；`failover` 优先使用一条链路，只有不可用时才切换到其他链路。一般需要同时利用多条链路时用 `adaptive`。
+- `adaptive` 根据载波状态分配流量。`failover` 持续使用已选载波，直到它不可用。重新加入的载波可以在当前载波不可用时接管。需要同时使用多条载波时用 `adaptive`。
 - `max_concurrent_connects` 只限制启动时同时拨号的 path 数，不改变最终连接总数。服务端 `server.multipath.max_connections` 应不小于客户端总连接数；`max_sessions` 是服务端并发多路径会话上限。
+- `network_unavailable` 是单个承载的结果，只会让对应 path slot 进入退避并安排重试。只要仍有其他承载，VMUX 会话继续工作；最后一个承载退出后才会关闭会话，启用恢复宽限期时例外。`max_connections: 32` 会独立尝试 32 个 slot，因此部分 path 处于 warming 或 backoff 时，其他 path 仍可转发流量。
 - TCP path 只填写 `id`、`transport`、`connect_host`、`port`、`connections`。WS/WSS path 还要把 `ws_path` 写成服务端 `websocket.path`；WSS 必须填写 `tls_server_name`，`http_host` 用于 HTTP Host，省略时默认使用 `connect_host`。
 - path 也可以用 `url` 简写端点，例如 `"url": "wss://vpn.example.com[203.0.113.10]:443/tun"`。域名用于 TLS SNI 和 HTTP Host，中括号内的地址用于拨号，此时不要再填写其他端点字段。
 - 多路径不等于自动创建监听端口，也不等于自动发现线路。先为每个入口配置 DNS / 防火墙 / 反向代理，再把入口写进 `paths`。服务端仍需按普通方式配置相应的 `tcp.listen` 或 `websocket.listen`。

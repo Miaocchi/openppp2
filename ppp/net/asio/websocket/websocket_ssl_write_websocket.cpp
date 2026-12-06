@@ -1,6 +1,7 @@
 #include <ppp/net/asio/websocket/websocket_async_sslv_websocket.h>
 #include <ppp/net/asio/websocket/websocket_accept_sslv_websocket.h>
 #include <ppp/diagnostics/Error.h>
+#include <ppp/diagnostics/Telemetry.h>
 
 #include <ppp/IDisposable.h>
 #include <ppp/threading/Executors.h>
@@ -127,8 +128,18 @@ namespace ppp {
 
                     // Dispose() moves ssl_websocket_ out, so self alone does not own the stream;
                     // keep it alive until the write completes.
-                    auto complete = [self, this, ssl_websocket, payload, cb](const boost::system::error_code& ec, size_t sz) noexcept {
-                        bool ok = ec == boost::system::errc::success;
+                    const auto started = std::chrono::steady_clock::now();
+                    auto complete = [self, this, ssl_websocket, payload, cb, started,
+                        length = message.length](const boost::system::error_code& ec, size_t sz) noexcept {
+                        const bool ok = ec == boost::system::errc::success;
+                        if (!ok) {
+                            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - started).count();
+                            ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "websocket",
+                                "ssl write failed value=%d category=%s message=%s bytes=%zu expected=%d elapsed_ms=%lld disposed=%d",
+                                ec.value(), ec.category().name(), ec.message().c_str(), sz, length,
+                                static_cast<long long>(elapsed), IsDisposed() ? 1 : 0);
+                        }
                         if (false == ok &&
                             boost::asio::error::operation_aborted != ec &&
                             boost::beast::websocket::error::closed != ec)

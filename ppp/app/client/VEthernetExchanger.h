@@ -738,7 +738,7 @@ namespace ppp {
                     const ppp::app::multipath::PathManager::Attempt& path_slot,
                     ppp::transmissions::TcpTransmissionRole role, bool resume,
                     std::shared_ptr<ppp::app::multipath::PathAttempt>& path_attempt,
-                    YieldContext& y) noexcept;
+                    YieldContext& y, bool* retry_other_operation = nullptr) noexcept;
                 bool                                                                    HandleMultipathControlRecord(
                     const std::shared_ptr<ppp::transmissions::MultipathTransmission>& transmission,
                     const std::shared_ptr<const std::vector<std::uint8_t>>& payload) noexcept;

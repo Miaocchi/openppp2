@@ -11,6 +11,7 @@
 #include <ppp/net/Socket.h>
 #include <ppp/coroutines/asio/asio.h>
 #include <ppp/diagnostics/Error.h>
+#include <ppp/diagnostics/Telemetry.h>
 #include <boost/asio/bind_executor.hpp>
 
 namespace ppp {
@@ -76,6 +77,11 @@ namespace ppp {
                 if (read_ok) {
                     return true;
                 }
+
+                ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "websocket",
+                    "read failed value=%d category=%s message=%s disposed=%d",
+                    read_ec.value(), read_ec.category().name(), read_ec.message().c_str(),
+                    IsDisposed() ? 1 : 0);
 
                 if (boost::asio::error::operation_aborted == read_ec ||
                     boost::asio::error::eof == read_ec ||

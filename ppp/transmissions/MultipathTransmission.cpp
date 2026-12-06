@@ -1,6 +1,7 @@
 #include <ppp/transmissions/MultipathTransmission.h>
 #include <ppp/configurations/AppConfiguration.h>
 #include <ppp/diagnostics/Telemetry.h>
+#include <ppp/threading/Executors.h>
 #include <ppp/transmissions/ITcpipTransmission.h>
 #include <ppp/transmissions/TransmissionFrameLimits.h>
 
@@ -336,14 +337,34 @@ bool MultipathTransmission::WriteSecureRecord(std::uint8_t type, const void* dat
 
 bool MultipathTransmission::ReadRecord(YieldContext& y, std::uint8_t& type,
     std::vector<std::uint8_t>& data) noexcept {
-    if (!carrier_) return false;
+    if (!carrier_) {
+        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+            "read record failed reason=no_carrier");
+        return false;
+    }
     int length = 0;
     auto packet = carrier_->Read(y, length);
     if (!packet || length <= 0 || static_cast<std::size_t>(length) >
-        ppp::cryptography::noise::MultipathRecordMaxPlaintext + ppp::cryptography::noise::MultipathRecordOverhead) return false;
+        ppp::cryptography::noise::MultipathRecordMaxPlaintext + ppp::cryptography::noise::MultipathRecordOverhead) {
+        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+            "read record failed reason=carrier_read length=%d error=%u",
+            length, static_cast<unsigned>(ppp::diagnostics::GetLastErrorCode()));
+        return false;
+    }
     std::lock_guard<std::mutex> lock(secure_mutex_);
-    return secure_.IsReady() && secure_.Open(reinterpret_cast<const std::uint8_t*>(packet.get()),
+    const bool opened = secure_.IsReady() && secure_.Open(reinterpret_cast<const std::uint8_t*>(packet.get()),
         static_cast<std::size_t>(length), type, data);
+    if (opened) {
+        ++opened_records_;
+        if (type == ApplicationRecord) {
+            main_rx_record_ = opened_records_;
+        }
+    } else {
+        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+            "read record failed reason=secure_open length=%d secure_ready=%d",
+            length, secure_.IsReady() ? 1 : 0);
+    }
+    return opened;
 }
 
 bool MultipathTransmission::ReadSecureRecord(YieldContext& y, std::uint8_t& type,
@@ -464,7 +485,11 @@ void MultipathTransmission::ApplicationPump(YieldContext& y) noexcept {
         }
         LogicalChannel* channel = type == ApplicationRecord ? &main_channel_ :
             (type == MuxRecord ? &mux_channel_ : nullptr);
-        if (!channel || !QueueLogicalRecord(y, *channel, std::move(plaintext))) break;
+        if (!channel || !QueueLogicalRecord(y, *channel, std::move(plaintext))) {
+            ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                "application pump stopped reason=queue_failed type=%u", static_cast<unsigned>(type));
+            break;
+        }
     }
     YieldContext::Anchor main_wake, mux_wake;
     {
@@ -485,11 +510,17 @@ void MultipathTransmission::ApplicationPump(YieldContext& y) noexcept {
 bool MultipathTransmission::QueueLogicalRecord(YieldContext& y, LogicalChannel& channel,
     std::vector<std::uint8_t>&& plaintext) noexcept {
     const std::size_t size = plaintext.size();
+    const auto received_at = ppp::threading::Executors::GetTickCount();
     for (;;) {
         YieldContext::Anchor wake, pause;
+        std::size_t queued_records = 0, queued_bytes = 0;
         {
             std::lock_guard<std::mutex> lock(channels_mutex_);
-            if (channel.closed || disposed_) return false;
+            if (disposed_) return false;
+            channel.last_record_ms = received_at;
+            // The peer can have authenticated VMUX records in flight after
+            // local VMUX closure. Keep draining the shared carrier for PPP.
+            if (channel.closed) return &channel == &mux_channel_;
             if (channel.records.size() < MaxLogicalRecords && size <= MaxLogicalBytes - channel.queued_bytes) {
                 try { channel.records.push_back(std::move(plaintext)); }
                 catch (...) { return false; }
@@ -501,6 +532,8 @@ bool MultipathTransmission::QueueLogicalRecord(YieldContext& y, LogicalChannel& 
                 pause = y.Arm();
                 if (!pause) return false;
                 channel.pump_waiter = pause;
+                queued_records = channel.records.size();
+                queued_bytes = channel.queued_bytes;
             }
         }
         if (!pause) {
@@ -508,8 +541,71 @@ bool MultipathTransmission::QueueLogicalRecord(YieldContext& y, LogicalChannel& 
             return true;
         }
         ppp::telemetry::Count("multipath.receive.backpressure", 1);
+        ppp::telemetry::Log(ppp::telemetry::Level::kDebug, "multipath",
+            "carrier receive paused channel=%s queued_records=%zu queued_bytes=%zu pending_bytes=%zu",
+            &channel == &mux_channel_ ? "vmux" : "main", queued_records, queued_bytes, size);
         if (!y.Suspend(pause)) return false;
     }
+}
+
+bool MultipathTransmission::HasRecentMuxReceive(std::uint64_t max_age) noexcept {
+    std::lock_guard<std::mutex> lock(channels_mutex_);
+    // Read the clock after synchronizing with the receive timestamp.
+    const auto now = ppp::threading::Executors::GetTickCount();
+    const auto last = mux_channel_.last_record_ms;
+    return !disposed_ && !mux_channel_.closed && last != 0 && last <= now && now - last < max_age;
+}
+
+void MultipathTransmission::LogReceiveState(const char* reason) const noexcept {
+    LogMainRecordState(reason);
+    struct ChannelSnapshot {
+        long long last_record_age_ms;
+        std::size_t queued_records;
+        std::size_t buffered_bytes;
+        bool reader_waiting;
+        bool pump_waiting;
+    };
+    ChannelSnapshot main{}, mux{};
+    {
+        std::lock_guard<std::mutex> lock(channels_mutex_);
+        const auto now = ppp::threading::Executors::GetTickCount();
+        const auto snapshot = [now](const LogicalChannel& channel) noexcept {
+            const auto last = channel.last_record_ms;
+            const auto age = last == 0 ? -1LL : static_cast<long long>(now >= last ? now - last : 0);
+            return ChannelSnapshot{age, channel.records.size(),
+                channel.queued_bytes + channel.plaintext.size() - channel.plaintext_offset,
+                static_cast<bool>(channel.waiter), static_cast<bool>(channel.pump_waiter)};
+        };
+        main = snapshot(main_channel_);
+        mux = snapshot(mux_channel_);
+    }
+    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+        "receive state reason=%s pump_stopped=%u main_record_age_ms=%lld main_queued=%zu main_bytes=%zu main_reader_wait=%u main_pump_wait=%u mux_record_age_ms=%lld mux_queued=%zu mux_bytes=%zu mux_reader_wait=%u mux_pump_wait=%u carrier_pending_tx_items=%d carrier_pending_tx_bytes=%d",
+        reason, IsApplicationPumpStopped() ? 1u : 0u,
+        main.last_record_age_ms, main.queued_records, main.buffered_bytes,
+        main.reader_waiting ? 1u : 0u, main.pump_waiting ? 1u : 0u,
+        mux.last_record_age_ms, mux.queued_records, mux.buffered_bytes,
+        mux.reader_waiting ? 1u : 0u, mux.pump_waiting ? 1u : 0u,
+        carrier_ ? carrier_->GetPendingItems() : 0, carrier_ ? carrier_->GetPendingBytes() : 0);
+}
+
+void MultipathTransmission::LogMainRecordState(const char* reason) const noexcept {
+    std::uint64_t sealed, opened, main_rx, main_sealed, main_accepted, main_completed;
+    {
+        std::lock_guard<std::mutex> lock(secure_mutex_);
+        sealed = sealed_records_;
+        opened = opened_records_;
+        main_rx = main_rx_record_;
+        main_sealed = main_tx_sealed_;
+        main_accepted = main_tx_accepted_;
+        main_completed = main_tx_completed_.load(std::memory_order_relaxed);
+    }
+    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+        "record state reason=%s role=%s tx_sealed=%llu main_tx_sealed=%llu main_tx_accepted=%llu main_tx_completed=%llu rx_opened=%llu main_rx_opened=%llu",
+        reason, role_ == SecureRole::NetworkClientInitiator ? "client" : "server",
+        static_cast<unsigned long long>(sealed), static_cast<unsigned long long>(main_sealed),
+        static_cast<unsigned long long>(main_accepted), static_cast<unsigned long long>(main_completed),
+        static_cast<unsigned long long>(opened), static_cast<unsigned long long>(main_rx));
 }
 
 void MultipathTransmission::CloseLogicalChannel(std::uint8_t type) noexcept {
@@ -568,8 +664,12 @@ std::shared_ptr<Byte> MultipathTransmission::ReadLogicalBytes(YieldContext& y,
                         channel.plaintext.begin() + channel.plaintext_offset);
                     channel.plaintext_offset = 0;
                 }
-                try { channel.plaintext.insert(channel.plaintext.end(), record.begin(), record.end()); }
-                catch (...) { failed = true; break; }
+                if (channel.plaintext.empty()) {
+                    channel.plaintext = std::move(record);
+                } else {
+                    try { channel.plaintext.insert(channel.plaintext.end(), record.begin(), record.end()); }
+                    catch (...) { failed = true; break; }
+                }
             }
             if (!failed && channel.plaintext.size() - channel.plaintext_offset < static_cast<std::size_t>(length)) {
                 channel.waiter = anchor;
@@ -687,6 +787,21 @@ bool MultipathTransmission::HandshakeServer(YieldContext& y, const Int128& sessi
 
 void MultipathTransmission::Dispose() noexcept {
     if (disposed_.exchange(true, std::memory_order_acq_rel)) return;
+    if (application_io_started_.load(std::memory_order_acquire)) {
+        LogMainRecordState("dispose");
+    }
+    bool mux_created = false;
+    {
+        std::lock_guard<std::mutex> lock(channels_mutex_);
+        mux_created = mux_subchannel_created_;
+    }
+    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+        "multipath dispose error=%u application_io=%d pump_started=%d pump_stopped=%d mux_created=%d",
+        static_cast<unsigned>(ppp::diagnostics::GetLastErrorCode()),
+        application_io_started_.load(std::memory_order_acquire) ? 1 : 0,
+        application_pump_started_.load(std::memory_order_acquire) ? 1 : 0,
+        application_pump_stopped_.load(std::memory_order_acquire) ? 1 : 0,
+        mux_created ? 1 : 0);
     YieldContext::Anchor main_wake, mux_wake, main_pump_wake, mux_pump_wake;
     {
         std::lock_guard<std::mutex> lock(channels_mutex_);
@@ -823,6 +938,12 @@ bool MultipathTransmission::WriteLogicalBytes(std::shared_ptr<Byte> packet, int 
     // Records never handed to the carrier and the deferred token retire now;
     // records already accepted still complete once each and decrement the rest.
     pending->Finish(fragments - submitted + 1, submitted == fragments);
+    if (submitted != fragments) {
+        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+            "logical write truncated type=%u requested_records=%u submitted_records=%u plaintext=%u",
+            static_cast<unsigned>(record_type), static_cast<unsigned>(fragments),
+            static_cast<unsigned>(submitted), static_cast<unsigned>(total));
+    }
     return true;
 }
 
@@ -834,10 +955,18 @@ bool MultipathTransmission::SubmitSealedRecord(std::uint8_t type, const std::uin
         bool submitting = true;
         bool received = false;
         bool succeeded = false;
+        std::uint64_t main_record = 0;
         std::shared_ptr<MultipathTransmission> owner;
         AsynchronousWriteCallback callback;
 
         void Complete(bool ok) noexcept {
+            if (ok && main_record != 0) {
+                auto& completed = owner->main_tx_completed_;
+                auto previous = completed.load(std::memory_order_relaxed);
+                while (previous < main_record && !completed.compare_exchange_weak(
+                    previous, main_record, std::memory_order_relaxed)) {
+                }
+            }
             if (!ok) owner->Dispose();
             callback(ok);
         }
@@ -859,6 +988,10 @@ bool MultipathTransmission::SubmitSealedRecord(std::uint8_t type, const std::uin
             std::lock_guard<std::mutex> lock(secure_mutex_);
             sealed = !disposed_ && secure_.IsReady() && secure_.Seal(type, data, length, record);
             if (sealed) {
+                ++sealed_records_;
+                if (type == ApplicationRecord) {
+                    completion->main_record = main_tx_sealed_ = sealed_records_;
+                }
                 accepted = carrier_->Write(record.data(), static_cast<int>(record.size()),
                     [completion](bool ok) noexcept {
                         bool complete_now = false;
@@ -871,6 +1004,21 @@ bool MultipathTransmission::SubmitSealedRecord(std::uint8_t type, const std::uin
                         }
                         if (complete_now) completion->Complete(ok);
                     });
+                if (accepted && completion->main_record != 0) {
+                    main_tx_accepted_ = completion->main_record;
+                }
+                if (!accepted) {
+                    // Seal consumed a sequence number. No further record can
+                    // be sent on this carrier once that record was rejected.
+                    secure_.Clear();
+                    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                        "secure record write rejected type=%u plaintext=%u wire=%u pending_items=%d pending_bytes=%d max_items=%d max_bytes=%d error=%u",
+                        static_cast<unsigned>(type), static_cast<unsigned>(length),
+                        static_cast<unsigned>(record.size()), carrier_->GetPendingItems(),
+                        carrier_->GetPendingBytes(), carrier_->GetMaxPendingItems(),
+                        carrier_->GetMaxPendingBytes(),
+                        static_cast<unsigned>(ppp::diagnostics::GetLastErrorCode()));
+                }
             }
         }
     }
@@ -886,7 +1034,10 @@ bool MultipathTransmission::SubmitSealedRecord(std::uint8_t type, const std::uin
         completion->submitting = false;
     }
     if (complete_deferred) completion->Complete(deferred_result);
-    if (sealed && !accepted) Dispose();
+    if (sealed && !accepted) {
+        Dispose();
+        ppp::telemetry::Count("multipath.secure_record.write_rejected", 1);
+    }
     return accepted;
 }
 

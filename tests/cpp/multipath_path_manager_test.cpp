@@ -155,6 +155,35 @@ BOOST_AUTO_TEST_CASE(adaptive_trials_skip_backoff_and_other_dials_follow_configu
     }
 }
 
+BOOST_AUTO_TEST_CASE(child_refill_leaves_a_slot_for_primary_reconnect) {
+    mp::PathManager manager;
+    BOOST_REQUIRE(manager.Start(MakeConfig(2, 1, 2, 2)));
+    mp::PathManager::Attempt child;
+    mp::PathManager::Attempt primary;
+    BOOST_REQUIRE(manager.BeginAttemptReserved(0, child, 1));
+    BOOST_TEST(!manager.BeginAttemptReserved(0, primary, 1));
+    BOOST_REQUIRE(manager.MarkJoined(child));
+    BOOST_TEST(!manager.BeginAttemptReserved(0, primary, 1));
+    BOOST_REQUIRE(manager.BeginAttempt(0, primary));
+    BOOST_REQUIRE(manager.MarkJoined(primary));
+    BOOST_TEST(manager.JoinedCarriers() == 2u);
+}
+
+BOOST_AUTO_TEST_CASE(primary_retry_rotates_across_paths_even_when_earlier_slots_are_due) {
+    mp::PathManager manager;
+    BOOST_REQUIRE(manager.Start(MakeConfig(3, 2, 6, 1)));
+    mp::PathManager::Attempt attempt;
+    std::optional<std::uint16_t> previous_path;
+    std::uint64_t now = 1000;
+    for (std::uint16_t expected : {0, 1, 2, 0}) {
+        BOOST_REQUIRE(manager.BeginAttemptReserved(now, attempt, 0, previous_path));
+        BOOST_TEST(attempt.path_index == expected);
+        previous_path = attempt.path_index;
+        BOOST_REQUIRE(manager.Fail(attempt, now, mp::PathManager::Failure::Network));
+        now += 30000;
+    }
+}
+
 BOOST_AUTO_TEST_CASE(retry_backoff_is_jittered_bounded_and_stale_attempts_cannot_complete_retry) {
     mp::PathManager manager;
     BOOST_REQUIRE(manager.Start(MakeConfig(1, 1, 1, 1)));

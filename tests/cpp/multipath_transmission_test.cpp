@@ -329,6 +329,11 @@ public:
         return client_mux_ && server_mux_;
     }
 
+    void EnableNoDelay() {
+        client_socket_->set_option(tcp::no_delay(true));
+        server_socket_->set_option(tcp::no_delay(true));
+    }
+
     bool MuxRoundTrip(const std::string& payload, bool reverse = false) {
         if (!client_mux_ || !server_mux_) return false;
         auto reader = reverse ? client_mux_ : server_mux_;
@@ -385,6 +390,23 @@ public:
             return WaitFor([this]() { return server_secure_->IsApplicationPumpStopped(); });
         }
 
+        const auto probe_written = std::make_shared<std::atomic_int>(0);
+        const auto probe_read = std::make_shared<std::atomic_int>(0);
+        constexpr char probe = 'P';
+        if (!ppp::coroutines::YieldContext::Spawn(nullptr, *context_, server_strand_.get(),
+            [this, probe_read](ppp::coroutines::YieldContext& y) noexcept {
+                int length = 0;
+                const auto payload = server_secure_->Read(y, length);
+                probe_read->store(payload && length == 1 && *payload == probe ? 1 : -1);
+            }) || !client_secure_->Write(&probe, 1, [probe_written](bool ok) noexcept {
+                probe_written->store(ok ? 1 : -1);
+            }) || !WaitFor([&]() { return probe_written->load() != 0; }) || probe_written->load() != 1) {
+            return false;
+        }
+        // The authenticated main record is behind a VMUX record in the shared stream.
+        std::this_thread::sleep_for(20ms);
+        if (probe_read->load() != 0) return false;
+
         std::atomic<bool> received{false}, read_done{false};
         if (!ppp::coroutines::YieldContext::Spawn(nullptr, *context_, server_strand_.get(),
             [this, &received, &read_done](ppp::coroutines::YieldContext& y) noexcept {
@@ -403,7 +425,8 @@ public:
             Dispose();
             return false;
         }
-        return received && server_secure_->IsSecureReady();
+        return received && WaitFor([&]() { return probe_read->load() != 0; }) &&
+            probe_read->load() == 1 && server_secure_->IsSecureReady();
     }
 
     bool LogicalSubchannelsRoundTrip(bool handshake_subchannel = true) {
@@ -529,7 +552,18 @@ public:
         server_mux->Dispose();
         const bool woke = WaitFor([&]() { return pending.load() == 0; });
         const bool parent_ready = server_secure_->IsSecureReady();
-        return woke && read_failed && parent_ready;
+        if (!woke || !read_failed || !parent_ready) return false;
+
+        // The peer can still have data in flight when the receiver closes
+        // its VMUX subchannel. The next main-channel record must still arrive.
+        const auto late_write = std::make_shared<std::atomic_bool>(false);
+        if (!ppp::coroutines::YieldContext::Spawn(nullptr, *context_, client_strand_.get(),
+            [client_mux, late_write](ppp::coroutines::YieldContext& y) noexcept {
+                const std::string payload(20000, 'm');
+                late_write->store(client_mux->Write(y, payload.data(), static_cast<int>(payload.size())));
+            })) return false;
+        return WaitFor([late_write]() { return late_write->load(); }) &&
+            RoundTrip("main survives late VMUX data");
     }
 
     bool DisposeWakesBothLogicalReaders() {
@@ -1504,7 +1538,9 @@ BOOST_AUTO_TEST_CASE(dispose_wakes_main_and_mux_readers) {
 }
 
 BOOST_AUTO_TEST_CASE(full_mux_receive_queue_resumes_without_disposing_carrier) {
-    TcpMultipathPair pair;
+    EphemeralCa certificate;
+    TcpMultipathPair pair(true, &certificate);
+    pair.EnableNoDelay();
     BOOST_REQUIRE(pair.Run());
     BOOST_REQUIRE(pair.CreateMuxPair());
     BOOST_TEST(pair.CheckFullMuxReceiveQueue(false));
@@ -1530,6 +1566,27 @@ BOOST_AUTO_TEST_CASE(wss_forces_certificate_and_hostname_verification_with_split
     BOOST_REQUIRE(pair.Run());
     BOOST_TEST(pair.ExportersMatch());
     BOOST_TEST(pair.RoundTrip(std::string(20000, 's')));
+}
+
+BOOST_AUTO_TEST_CASE(single_wss_carrier_delivers_100_mib_with_main_channel_traffic) {
+    EphemeralCa certificate;
+    TcpMultipathPair pair(true, &certificate);
+    pair.EnableNoDelay();
+    BOOST_REQUIRE(pair.Run());
+    BOOST_REQUIRE(pair.LogicalSubchannelsRoundTrip(false));
+
+    constexpr std::size_t total = 100 * 1024 * 1024;
+    constexpr std::size_t frame_size = 60000;
+    std::string frame(frame_size, '\0');
+    for (std::size_t sent = 0; sent < total; sent += frame_size) {
+        frame.resize(std::min(frame_size, total - sent));
+        std::fill(frame.begin(), frame.end(), static_cast<char>(sent / frame_size % 128));
+        BOOST_REQUIRE_MESSAGE(pair.MuxRoundTrip(frame, true), "bytes delivered: " << sent);
+        if ((sent / frame_size) % 32 == 0) {
+            BOOST_REQUIRE_MESSAGE(pair.RoundTrip("main request") && pair.RoundTrip("main reply", true),
+                "main traffic stalled after VMUX delivered " << sent + frame.size() << " bytes");
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(wss_rejects_untrusted_ca_even_when_legacy_verification_is_off) {

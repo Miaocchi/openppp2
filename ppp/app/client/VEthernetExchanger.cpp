@@ -1,4 +1,5 @@
 #include <ppp/configurations/AppConfiguration.h>
+#include <optional>
 #include <ppp/transmissions/proxys/IForwarding.h>
 #include <ppp/app/client/VEthernetNetworkSwitcher.h>
 #include <ppp/app/client/VEthernetExchanger.h>
@@ -724,6 +725,9 @@ namespace ppp {
                 const auto fail = [&transmission](
                     ppp::diagnostics::ErrorCode error) noexcept -> bool {
                     ppp::diagnostics::SetLastErrorCode(error);
+                    ppp::telemetry::Log(Level::kInfo, "transport_auth",
+                        "client authentication failed stage=protocol error=%d transmission=%u",
+                        static_cast<int>(error), transmission ? 1u : 0u);
                     if (transmission) {
                         transmission->Dispose();
                     }
@@ -1782,7 +1786,7 @@ namespace ppp {
                 const ppp::app::multipath::PathManager::Attempt& path_slot,
                 ppp::transmissions::TcpTransmissionRole role, bool resume,
                 std::shared_ptr<ppp::app::multipath::PathAttempt>& path_attempt_out,
-                YieldContext& y) noexcept {
+                YieldContext& y, bool* retry_other_operation) noexcept {
                 using namespace ppp::app::multipath;
                 using namespace ppp::app::multipath::wire;
                 AppConfigurationPtr configuration = GetConfiguration();
@@ -1839,6 +1843,17 @@ namespace ppp {
                 }
 
                 const auto noise_started = std::chrono::steady_clock::now();
+                const char* failure_stage = "secure_open";
+                const auto fail_carrier = [&]() noexcept -> ITransmissionPtr {
+                    ppp::telemetry::Log(Level::kInfo, "multipath",
+                        "carrier open failed stage=%s path_index=%zu role=%u error=%d",
+                        failure_stage, path_slot.path_index, static_cast<unsigned int>(role),
+                        static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
+                    path_attempt->Complete();
+                    raw->Dispose();
+                    return nullptr;
+                };
+
                 ppp::cryptography::noise::Bytes32 psk_bytes{};
                 std::memcpy(psk_bytes.data(), key->secret.data(), psk_bytes.size());
                 ppp::cryptography::noise::Secret32 psk(std::move(psk_bytes));
@@ -1852,9 +1867,7 @@ namespace ppp {
                     ppp::cryptography::noise::HandshakeRole::NetworkClientInitiator);
                 if (!secured || !path_attempt->AddCancel([secured]() noexcept { secured->Dispose(); }) ||
                     !secured->StartSecureClient(y) || !path_attempt->IsActive()) {
-                    path_attempt->Complete();
-                    raw->Dispose();
-                    return nullptr;
+                    return fail_carrier();
                 }
                 const auto admission_started = std::chrono::steady_clock::now();
                 ppp::telemetry::Histogram("multipath.dial.noise_ms",
@@ -1879,13 +1892,21 @@ namespace ppp {
                     ClearSensitivePayload(request);
                     return ok;
                 };
-                const auto receive_record = [&secured, &path_attempt, &y, &configuration](RecordType type,
-                    std::vector<std::uint8_t>& response) noexcept {
+                const auto receive_record = [&secured, &path_attempt, &y, &configuration, &path_slot](
+                    RecordType type, std::vector<std::uint8_t>& response) noexcept {
                     std::uint8_t received_type = 0;
                     const bool ok = path_attempt->IsActive() &&
                         secured->ReadAdmissionResponse(y, received_type, response, !configuration->key.plaintext) &&
                         received_type == static_cast<std::uint8_t>(type) && path_attempt->IsActive();
-                    if (!ok) ClearSensitivePayload(response);
+                    if (!ok) {
+                        ppp::telemetry::Log(Level::kInfo, "multipath",
+                            "carrier admission exchange failed path_index=%zu expected=%u received=%u error=%d active=%u",
+                            path_slot.path_index, static_cast<unsigned int>(type),
+                            static_cast<unsigned int>(received_type),
+                            static_cast<int>(ppp::diagnostics::GetLastErrorCode()),
+                            path_attempt->IsActive() ? 1u : 0u);
+                        ClearSensitivePayload(response);
+                    }
                     return ok;
                 };
                 const auto exchange_record = [&send_record, &receive_record](RecordType request_type,
@@ -1907,14 +1928,16 @@ namespace ppp {
                         ticket.grace = multipath_ticket_.grace;
                         ticket.fast_resume = multipath_ticket_.fast_resume;
                         ticket.fast_resume_handshake = multipath_ticket_.fast_resume_handshake;
+
                         has_ticket = true;
                     }
                     create_request_id = multipath_create_request_id_;
                 }
 
                 if (!has_ticket) {
+                    failure_stage = "create";
                     if (create_request_id.empty() && !make_id(FastResumeHandshakeCreatePrefix, create_request_id)) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                     bool recover_create;
                     {
@@ -1927,7 +1950,7 @@ namespace ppp {
                     Secret32 binding{};
                     if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1 ||
                         !bind_candidate(create_request_id, carrier_id, nonce, binding)) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                     std::vector<std::uint8_t> request_payload, response_payload;
                     CreateResponse created;
@@ -1950,7 +1973,7 @@ namespace ppp {
                         ClearSensitivePayload(response_payload);
                         if (!decoded) {
                             ppp::telemetry::Log(Level::kInfo, "multipath", "create recovery failed: no valid query response");
-                            path_attempt->Complete(); raw->Dispose(); return nullptr;
+                            return fail_carrier();
                         }
                         created = response.create;
                         OPENSSL_cleanse(response.create.credential.data(), response.create.credential.size());
@@ -1971,7 +1994,7 @@ namespace ppp {
                         create.candidate_binding = binding;
                         create.failover = configuration->client.multipath.policy == "failover";
                         if (!EncodeCreateRequest(create, request_payload)) {
-                            path_attempt->Complete(); raw->Dispose(); return nullptr;
+                            return fail_carrier();
                         }
                         {
                             std::lock_guard<std::mutex> lock(multipath_session_mutex_);
@@ -1983,14 +2006,14 @@ namespace ppp {
                         ClearSensitivePayload(response_payload);
                         if (!decoded) {
                             ppp::telemetry::Log(Level::kInfo, "multipath", "create failed: no valid create response");
-                            path_attempt->Complete(); raw->Dispose(); return nullptr;
+                            return fail_carrier();
                         }
                     }
                     if (created.result != CreateResult::Accepted && created.result != CreateResult::Duplicate) {
                         ppp::telemetry::Log(Level::kInfo, "multipath", "create refused: recovery=%d result=%d",
                             recover_create ? 1 : 0, static_cast<int>(created.result));
                         OPENSSL_cleanse(created.credential.data(), created.credential.size());
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                     OPENSSL_cleanse(nonce.data(), nonce.size());
                     OPENSSL_cleanse(binding.data(), binding.size());
@@ -1998,7 +2021,7 @@ namespace ppp {
                         created.grace_ms == 0 ||
                         created.failover != (configuration->client.multipath.policy == "failover")) {
                         OPENSSL_cleanse(created.credential.data(), created.credential.size());
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                     ticket.id = created.session_id;
                     ticket.client_session_id = created.client_session_id;
@@ -2022,6 +2045,7 @@ namespace ppp {
                     }
                 }
 
+                failure_stage = "join_reserve";
                 const bool fast_resume = resume && has_ticket && ticket.fast_resume;
                 const bool with_handshake = fast_resume && ticket.fast_resume_handshake &&
                     role == ppp::transmissions::TcpTransmissionRole::Main;
@@ -2030,10 +2054,10 @@ namespace ppp {
                     // Keep the request ID across lost replies. Every attempt still
                     // uses a new nonce, carrier ID and Noise exporter binding.
                     try { join_request_id = "resume/fast/" + std::to_string(ticket.generation); }
-                    catch (...) { path_attempt->Complete(); raw->Dispose(); return nullptr; }
+                    catch (...) { return fail_carrier(); }
                 }
                 else if (!make_id(resume ? "resume/" : "join/", join_request_id)) {
-                    path_attempt->Complete(); raw->Dispose(); return nullptr;
+                    return fail_carrier();
                 }
                 JoinRequest join;
                 join.operation = resume ? JoinOperation::Resume : JoinOperation::Join;
@@ -2051,7 +2075,7 @@ namespace ppp {
                 }
                 if (RAND_bytes(join.client_nonce.data(), static_cast<int>(join.client_nonce.size())) != 1 ||
                     !bind_candidate(join.request_id, carrier_id, join.client_nonce, join.candidate_binding)) {
-                    path_attempt->Complete(); raw->Dispose(); return nullptr;
+                    return fail_carrier();
                 }
                 const auto send_join_phase = [&send_record, &ticket, &join](JoinPhase phase) noexcept {
                     join.phase = phase;
@@ -2061,14 +2085,24 @@ namespace ppp {
                     ClearSensitivePayload(payload);
                     return ok;
                 };
-                const auto receive_join_phase = [&receive_record, &ticket, &join](JoinPhase phase,
-                    JoinResponse& response) noexcept {
+                const auto receive_join_phase = [&receive_record, &ticket, &join, retry_other_operation](
+                    JoinPhase phase, JoinResponse& response) noexcept {
                     std::vector<std::uint8_t> response_payload;
                     const bool ok = receive_record(RecordType::JoinResponse, response_payload) &&
                         DecodeJoinResponse(response_payload.data(), response_payload.size(), response,
                             phase == JoinPhase::FastResumeHandshake);
                     ClearSensitivePayload(response_payload);
-                    if (!ok || (phase != JoinPhase::Reserve && response.server_nonce != join.server_nonce)) return false;
+                    if (!ok) return false;
+                    // Rejection arrives on the authenticated Noise carrier. It has
+                    // no ticket proof, unlike a successful response, so it must be
+                    // classified before the proof is verified.
+                    if (response.result == JoinResult::Rejected && retry_other_operation &&
+                        ((join.operation == JoinOperation::Join && phase == JoinPhase::Commit) ||
+                         (join.operation == JoinOperation::Resume && phase == JoinPhase::Reserve))) {
+                        *retry_other_operation = true;
+                        return false;
+                    }
+                    if (phase != JoinPhase::Reserve && response.server_nonce != join.server_nonce) return false;
                     JoinRequest proof_request = join;
                     proof_request.phase = phase == JoinPhase::Reserve ? JoinPhase::Confirm : phase;
                     proof_request.server_nonce = response.server_nonce;
@@ -2082,20 +2116,18 @@ namespace ppp {
                     const auto phase = with_handshake ? JoinPhase::FastResumeHandshake : JoinPhase::FastResume;
                     if (with_handshake) {
                         const Int128 nmux = secured->MakeFastResumeClientHandshake();
-                        if (nmux == 0) {
-                            path_attempt->Complete(); raw->Dispose(); return nullptr;
-                        }
+                        if (nmux == 0) return fail_carrier();
                         join.client_handshake = ClientSessionIdFromInt128(nmux);
                         join.client_handshake_kf = static_cast<std::uint32_t>(configuration->key.kf);
                     }
                     if (!send_join_phase(phase) ||
                         !receive_join_phase(phase, join_response) ||
                         join_response.result != JoinResult::Committed || join_response.generation <= ticket.generation) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                     if (with_handshake && !secured->AcceptFastResumeServerHandshake(
                             ClientSessionIdToInt128(join_response.server_handshake))) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                     ppp::telemetry::Count("multipath.dial.fast_resume", 1);
                     if (with_handshake) ppp::telemetry::Count("multipath.dial.fast_resume_handshake", 1);
@@ -2103,7 +2135,7 @@ namespace ppp {
                 else {
                     if (!send_join_phase(JoinPhase::Reserve) || !receive_join_phase(JoinPhase::Reserve, join_response) ||
                         (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate)) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                     join.server_nonce = join_response.server_nonce;
                     // Both proofs use the nonce from Reserve. The server verifies
@@ -2112,9 +2144,16 @@ namespace ppp {
                         !receive_join_phase(JoinPhase::Confirm, join_response) ||
                         (join_response.result != JoinResult::Accepted && join_response.result != JoinResult::Duplicate) ||
                         !receive_join_phase(JoinPhase::Commit, join_response) || join_response.result != JoinResult::Committed) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                 }
+                if (resume) {
+                    ppp::telemetry::Log(Level::kInfo, "multipath",
+                        "resume committed generation_before=%llu generation_after=%llu",
+                        static_cast<unsigned long long>(ticket.generation),
+                        static_cast<unsigned long long>(join_response.generation));
+                }
+
                 ppp::telemetry::Histogram("multipath.dial.admission_ms",
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - admission_started).count());
@@ -2134,7 +2173,8 @@ namespace ppp {
                         }
                     }
                     if (!reconciled) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        failure_stage = "join_reconcile";
+                        return fail_carrier();
                     }
                 }
                 OPENSSL_cleanse(join.client_nonce.data(), join.client_nonce.size());
@@ -2151,15 +2191,17 @@ namespace ppp {
                         type == ppp::transmissions::MultipathTransmission::ControlRecord &&
                         self->HandleMultipathControlRecord(secured, payload);
                 }) || !secured->BeginApplicationIO()) {
-                    path_attempt->Complete(); raw->Dispose(); return nullptr;
+                    failure_stage = "application_io";
+                    return fail_carrier();
                 }
+                failure_stage = "replay_control";
                 for (const auto& replay : replay_controls) {
                     std::vector<std::uint8_t> encoded;
                     if (!EncodeControlMessage(replay, encoded) ||
                         !secured->WriteSecureRecord(y,
                             ppp::transmissions::MultipathTransmission::ControlRecord,
                             encoded.data(), encoded.size())) {
-                        path_attempt->Complete(); raw->Dispose(); return nullptr;
+                        return fail_carrier();
                     }
                 }
                 path_attempt_out = path_attempt;
@@ -2470,6 +2512,12 @@ namespace ppp {
                     return true;
                 }
 
+                ppp::telemetry::Log(Level::kInfo, "client_exchanger",
+                    "main linklayer keepalive failed error=%d",
+                    static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
+                if (auto carrier = std::dynamic_pointer_cast<ppp::transmissions::MultipathTransmission>(transmission)) {
+                    carrier->LogReceiveState("client_linklayer_keepalive");
+                }
                 IDisposable::Dispose(transmission);
                 return false;
             }
@@ -2562,7 +2610,7 @@ namespace ppp {
                 const bool peer_enables_auth = transmission->PeerEnablesTransportAuthV1();
                 const bool run_transport_auth = noerror && ShouldRunClientTransportAuth(
                     transport_kind, auth_policy_enabled, peer_supports_auth, peer_enables_auth);
-                ppp::telemetry::Log(Level::kDebug, "transport_auth",
+                ppp::telemetry::Log(Level::kInfo, "transport_auth",
                     "client child decision handshake_ok=%u auth_kind=%u transport_kind=%u policy=%u peer_v1=%u peer_enabled=%u run=%u",
                     noerror ? 1u : 0u, static_cast<unsigned int>(auth_kind),
                     static_cast<unsigned int>(transport_kind),
@@ -2662,7 +2710,7 @@ namespace ppp {
                         }
                     }
                 }
-                ppp::telemetry::Log(Level::kDebug, "transport_auth",
+                ppp::telemetry::Log(Level::kInfo, "transport_auth",
                     "client child result=%s error=%d",
                     transport_auth_ran ? (noerror ? "ok" : "failed") : "not_run",
                     noerror ? 0 : static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
@@ -2889,6 +2937,8 @@ namespace ppp {
                 }
 
                 bool run_once = false;
+                std::optional<bool> next_primary_resume;
+                std::optional<std::uint16_t> previous_primary_path;
                 while (!disposed_.load(std::memory_order_acquire)) {
                     ExchangeToConnectingState();
 #if defined(_IPHONE)
@@ -2902,20 +2952,32 @@ namespace ppp {
                     bool retry_primary_immediately = false;
                     ITransmissionPtr transmission;
                     if (multipath_enabled) {
-                        bool resume = false;
+                        bool primary_slot_acquired = false;
                         {
                             std::lock_guard<std::mutex> lock(multipath_reconnect_mutex_);
                             multipath_reconnect_pending_ = false;
-                            multipath_paths_.BeginAttempt(Executors::GetTickCount(), primary_path_slot);
-                            resume = multipath_resume_primary_.load(std::memory_order_acquire);
+                            primary_slot_acquired = multipath_paths_.BeginAttemptReserved(
+                                Executors::GetTickCount(), primary_path_slot, 0, previous_primary_path);
                         }
-                        if (primary_path_slot.valid) {
+                        if (primary_slot_acquired) {
+                            previous_primary_path = primary_path_slot.path_index;
                             multipath_paths_.MarkAuthenticating(primary_path_slot);
                             std::shared_ptr<ppp::app::multipath::PathAttempt> path_attempt;
+                            // Surviving child carriers keep the server's ticket Active.
+                            const bool resume = next_primary_resume.value_or(
+                                multipath_resume_primary_.load(std::memory_order_acquire) &&
+                                    multipath_paths_.JoinedCarriers() == 0);
+                            bool retry_other_operation = false;
                             transmission = OpenMultipathCarrier(context, strand, primary_path_slot,
                                 ppp::transmissions::TcpTransmissionRole::Main,
-                                resume, path_attempt, y);
+                                resume, path_attempt, y, &retry_other_operation);
+                            if (retry_other_operation) {
+                                next_primary_resume = !resume;
+                                ppp::telemetry::Log(Level::kInfo, "multipath",
+                                    "primary admission rejected; next operation=%s", resume ? "join" : "resume");
+                            }
                             if (transmission && path_attempt) {
+                                next_primary_resume.reset();
                                 primary_path_lifetime = path_attempt->TakeLifetime();
                                 path_attempt->Complete();
                                 primary_path_joined = multipath_paths_.MarkJoined(
@@ -2998,8 +3060,17 @@ namespace ppp {
                             bool sent_fresh_probe = false;
                             SessionResumeNegotiationResult negotiation =
                                 SessionResumeNegotiationResult::Fresh;
+                            const char* handshake_stage = "inner_handshake";
                             established = (multipath_enabled && transmission->IsHandshakeComplete()) ||
                                 transmission->HandshakeServer(y, GetId(), true);
+                            ppp::telemetry::Log(Level::kInfo, "multipath",
+                                "primary handshake result ok=%u error=%d auth_method=%u binding=%u exporter=%u",
+                                established ? 1u : 0u,
+                                static_cast<int>(ppp::diagnostics::GetLastErrorCode()),
+                                static_cast<unsigned int>(transmission->GetAuthenticatedCarrierMethod()),
+                                transmission->IsAuthenticatedCarrierBindingActive() ? 1u : 0u,
+                                transmission->HasAuthenticatedSessionExporter() ? 1u : 0u);
+
                             if (established && multipath_enabled) {
                                 // RunMultipath has already authenticated and committed this carrier.
                                 // Its inner handshake advertises the underlying TCP/WS capabilities,
@@ -3038,12 +3109,14 @@ namespace ppp {
                                         recovery_carrier_eligible,
                                         session_resume_armed_, session_resume_root_.IsSet());
                                 if (preamble == ClientSessionResumePreamble::FreshProbe) {
+                                    handshake_stage = "fresh_probe";
                                     established = EchoLanToRemoteExchanger(
                                         transmission, y) > -1;
                                     sent_fresh_probe = established;
                                 }
                             }
                             if (established) {
+                                handshake_stage = "session_negotiation";
                                 negotiation = NegotiateSessionResume(transmission,
                                     initial_information,
                                     has_initial_information, y);
@@ -3080,10 +3153,12 @@ namespace ppp {
                                 }
                             }
                             if (established && has_initial_information) {
+                                handshake_stage = "initial_information";
                                 established = ApplyPreDataInformation(
                                     transmission, initial_information, y);
                             }
                             if (established && !sent_fresh_probe) {
+                                handshake_stage = "lan_registration";
                                 established = EchoLanToRemoteExchanger(transmission, y) > -1;
                             }
 
@@ -3092,6 +3167,10 @@ namespace ppp {
                                 expected, HandshakeCompleted, std::memory_order_acq_rel) && expected == HandshakeTimedOut;
                             handshake_timer->cancel();
                             if (handshake_timed_out) {
+                                if (multipath_enabled) {
+                                    ppp::telemetry::Log(Level::kInfo, "multipath",
+                                        "primary handshake timed out stage=%s", handshake_stage);
+                                }
                                 established = false;
                                 ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SocketTimeout);
                             }
@@ -3128,9 +3207,11 @@ namespace ppp {
                                 multipath_paths_.Fail(primary_path_slot, Executors::GetTickCount(),
                                     ppp::app::multipath::PathManager::Failure::Network);
                                 std::lock_guard<std::mutex> lock(multipath_session_mutex_);
-                                if (multipath_ticket_.credential.IsSet() &&
-                                    multipath_paths_.JoinedCarriers() == 0) {
+                                if (multipath_ticket_.credential.IsSet()) {
                                     multipath_resume_primary_.store(true, std::memory_order_release);
+                                    ppp::telemetry::Log(Level::kInfo, "multipath",
+                                        "primary reconnect scheduled reason=primary_open_failed joined=%zu",
+                                        multipath_paths_.JoinedCarriers());
                                 }
                             }
                             if (!transport_auth_failed && IsTerminalSessionResumeError(
@@ -3147,6 +3228,7 @@ namespace ppp {
 #endif
                             transmission_ = transmission;
                             ExchangeToEstablishState();
+                            previous_primary_path.reset();
                             ppp::telemetry::Count("client_exchanger.connect", 1);
                             ppp::telemetry::Log(Level::kInfo, "client_exchanger", "exchanger connected");
                             bool main_run_ok = false;
@@ -3201,17 +3283,26 @@ namespace ppp {
                         transmission_.reset();
                     }
                     if (multipath_enabled && primary_path_joined) {
-                        const bool lost = multipath_paths_.CarrierLost(primary_path_slot,
-                            Executors::GetTickCount(), primary_ran ? &retry_primary_immediately : nullptr);
-                        if (lost && multipath_paths_.JoinedCarriers() == 0) {
-                            multipath_resume_primary_.store(true, std::memory_order_release);
+                        bool lost = false;
+                        {
+                            std::lock_guard<std::mutex> lock(multipath_primary_mutex_);
+                            lost = multipath_paths_.CarrierLost(primary_path_slot,
+                                Executors::GetTickCount(), primary_ran ? &retry_primary_immediately : nullptr);
+                            if (multipath_primary_transmission_ == transmission) {
+                                multipath_primary_transmission_.reset();
+                                multipath_primary_mux_channel_.reset();
+                                multipath_primary_mux_attached_.store(false,
+                                    std::memory_order_release);
+                            }
                         }
-                        std::lock_guard<std::mutex> lock(multipath_primary_mutex_);
-                        if (multipath_primary_transmission_ == transmission) {
-                            multipath_primary_transmission_.reset();
-                            multipath_primary_mux_channel_.reset();
-                            multipath_primary_mux_attached_.store(false,
-                                std::memory_order_release);
+                        if (lost) {
+                            std::lock_guard<std::mutex> lock(multipath_session_mutex_);
+                            if (multipath_ticket_.credential.IsSet()) {
+                                multipath_resume_primary_.store(true, std::memory_order_release);
+                                ppp::telemetry::Log(Level::kInfo, "multipath",
+                                    "primary reconnect scheduled reason=primary_lost joined=%zu",
+                                    multipath_paths_.JoinedCarriers());
+                            }
                         }
                     }
 #if defined(_IPHONE)
@@ -3487,7 +3578,7 @@ namespace ppp {
                                     }
                                 }
                                 if (configuration->client.multipath.enabled &&
-                                    configuration->client.multipath.policy == "adaptive" && configuration->mux.turbo) {
+                                    (configuration->client.multipath.policy == "failover" || configuration->mux.turbo)) {
                                     ordering_caps |= (Byte)vmux::vmux_net::ordering_caps_lazy_pool;
                                 }
                                 ok = DoMux(vnet_transmission, mux->Vlan, max_connections, (switcher_->mux_acceleration_ & PPP_MUX_ACCELERATION_REMOTE) != 0, ordering_caps, y);
@@ -3693,8 +3784,14 @@ namespace ppp {
                                     break;
                                 }
                                 ppp::app::multipath::PathManager::Attempt path_slot;
-                                if (!multipath_paths_.BeginAttempt(Executors::GetTickCount(), path_slot,
-                                    token != 0, mux->get_pool_path_floor() != 0, preferred_path)) break;
+                                {
+                                    std::lock_guard<std::mutex> lock(multipath_primary_mutex_);
+                                    const std::size_t reserve = multipath_primary_transmission_ ? 0 : 1;
+                                    if (!multipath_paths_.BeginAttempt(Executors::GetTickCount(), path_slot,
+                                            token != 0, mux->get_pool_path_floor() != 0, preferred_path,
+                                            reserve, std::nullopt)) break;
+                                }
+
                                 multipath_paths_.MarkAuthenticating(path_slot);
                                 std::shared_ptr<ppp::app::multipath::PathAttempt> path_attempt;
                                 ITransmissionPtr transmission = OpenMultipathCarrier(
@@ -4401,7 +4498,6 @@ namespace ppp {
                                 mux->apply_agreed_ordering(agreed_flow_v2, agreed_reliability, agreed_fec);
                                 mux->apply_write_fin_cap(ordering_caps);
                                 if (configuration->client.multipath.enabled &&
-                                    configuration->client.multipath.policy == "adaptive" && configuration->mux.turbo &&
                                     (ordering_caps & vmux::vmux_net::ordering_caps_lazy_pool) != 0) {
                                     if (configuration->mux.intent.enabled) {
                                         mux->set_pool_path_floor(static_cast<uint16_t>(
@@ -5526,12 +5622,19 @@ namespace ppp {
                 defer_for_child_links = NULLPTR == mux_coordinator_->Session() &&
                     ios_child_transmission_active_.load(std::memory_order_acquire) > 0;
 #endif
+                bool mux_receive_recent = false;
+                if (now >= keepalive_policy_.LastPacketAt() + SEND_ECHO_KEEP_ALIVE_PACKET_MMX_TIMEOUT) {
+                    if (auto carrier = std::dynamic_pointer_cast<ppp::transmissions::MultipathTransmission>(transmission)) {
+                        mux_receive_recent = carrier->HasRecentMuxReceive(5000);
+                    }
+                }
                 const ClientKeepAliveAction action = keepalive_policy_.Evaluate(
                     now,
                     immediately,
                     NULLPTR != transmission,
                     defer_for_child_links,
-                    SEND_ECHO_KEEP_ALIVE_PACKET_MMX_TIMEOUT);
+                    SEND_ECHO_KEEP_ALIVE_PACKET_MMX_TIMEOUT,
+                    mux_receive_recent);
                 if (action == ClientKeepAliveAction::DeferForChildLinks) {
                     ppp::telemetry::Count("client_exchanger.keepalive.defer_children", 1);
                     return false;
@@ -5542,6 +5645,9 @@ namespace ppp {
                         "echo keepalive stale disposing transmission silence_ms=%llu threshold_ms=%d",
                         (unsigned long long)(now - keepalive_policy_.LastPacketAt()),
                         SEND_ECHO_KEEP_ALIVE_PACKET_MMX_TIMEOUT);
+                    if (auto carrier = std::dynamic_pointer_cast<ppp::transmissions::MultipathTransmission>(transmission)) {
+                        carrier->LogReceiveState("client_echo_keepalive");
+                    }
                     transmission->Dispose();
 #if defined(_IPHONE)
                     ResetIosChildTransmissionSlots("keepalive_stale");

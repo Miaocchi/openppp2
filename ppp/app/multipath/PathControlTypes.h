@@ -64,6 +64,39 @@ enum class FailureClass : std::uint8_t {
     InvalidTransition,
 };
 
+inline const char* PathEventName(PathEvent event) noexcept {
+    switch (event) {
+    case PathEvent::Enable: return "enable";
+    case PathEvent::Disable: return "disable";
+    case PathEvent::DialStarted: return "dial_started";
+    case PathEvent::Authenticated: return "authenticated";
+    case PathEvent::Joined: return "joined";
+    case PathEvent::SampleUpdated: return "sample_updated";
+    case PathEvent::PressureChanged: return "pressure_changed";
+    case PathEvent::CarrierLost: return "carrier_lost";
+    case PathEvent::Drain: return "drain";
+    case PathEvent::RetryDue: return "retry_due";
+    case PathEvent::EpochChanged: return "epoch_changed";
+    case PathEvent::Stop: return "stop";
+    case PathEvent::TimerExpired: return "timer_expired";
+    }
+    return "unknown";
+}
+
+inline const char* FailureClassName(FailureClass failure) noexcept {
+    switch (failure) {
+    case FailureClass::None: return "none";
+    case FailureClass::Network: return "network";
+    case FailureClass::Timeout: return "timeout";
+    case FailureClass::Authentication: return "authentication";
+    case FailureClass::Configuration: return "configuration";
+    case FailureClass::Capacity: return "capacity";
+    case FailureClass::StaleEvent: return "stale_event";
+    case FailureClass::InvalidTransition: return "invalid_transition";
+    }
+    return "unknown";
+}
+
 struct PathCapabilities final {
     bool pacing = false;
     bool target_inflight = false;

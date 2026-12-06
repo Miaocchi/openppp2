@@ -47,3 +47,16 @@ BOOST_AUTO_TEST_CASE(reset_and_disconnected_sessions_are_inert) {
     BOOST_TEST(Action(policy.Evaluate(1000, false, false, false, 20)) ==
         Action(ClientKeepAliveAction::None));
 }
+
+BOOST_AUTO_TEST_CASE(recent_mux_data_preserves_echo_probes_with_a_bounded_grace) {
+    ClientKeepAlivePolicy policy;
+    policy.OnConnected(100, 20);
+
+    BOOST_TEST(Action(policy.Evaluate(200, false, true, false, 100, true)) ==
+        Action(ClientKeepAliveAction::SendEcho));
+    BOOST_TEST(policy.LastPacketAt() == 100u);
+    BOOST_TEST(Action(policy.Evaluate(201, false, true, false, 100, false)) ==
+        Action(ClientKeepAliveAction::CloseTransport));
+    BOOST_TEST(Action(policy.Evaluate(300, false, true, false, 100, true)) ==
+        Action(ClientKeepAliveAction::CloseTransport));
+}

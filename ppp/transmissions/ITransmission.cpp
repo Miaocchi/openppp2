@@ -339,8 +339,10 @@ namespace ppp {
                     return false;
                 }
 
+                ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::Success);
                 if (!transmission->WriteBytes(messages, messages_size, cb)) {
-                    if (!transmission->disposed_.load(std::memory_order_acquire)) {
+                    if (!transmission->disposed_.load(std::memory_order_acquire) &&
+                        ppp::diagnostics::GetLastErrorCode() == ppp::diagnostics::ErrorCode::Success) {
                         ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::TunnelWriteFailed);
                     }
                     return false;
@@ -1716,6 +1718,10 @@ namespace ppp {
          * @brief Reads one message using bridge decode workflow.
          */
         std::shared_ptr<Byte> ITransmission::Read(YieldContext& y, int& outlen) noexcept {
+            // Error codes are thread-local. Clear a result from an unrelated
+            // operation before entering the transport read so a null read
+            // cannot inherit and report stale route/firewall errors.
+            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::Success);
             std::shared_ptr<Byte> result = ITransmissionBridge::Read(this, y, outlen);
             if (NULLPTR == result && ppp::diagnostics::ErrorCode::Success == ppp::diagnostics::GetLastErrorCode()) {
                 // Distinguish disposed state from a normal I/O failure.
@@ -1977,11 +1983,17 @@ namespace ppp {
          * @brief Posts asynchronous cleanup of transmission and write queue resources.
          */
         void ITransmission::Dispose() noexcept {
+            const auto error = ppp::diagnostics::GetLastErrorCode();
             InvalidateAuthenticatedCarrierBinding();
             peer_supports_transport_auth_v1_.store(false, std::memory_order_release);
             peer_enables_transport_auth_v1_.store(false, std::memory_order_release);
             disposed_.store(true, std::memory_order_release);
-            ppp::telemetry::Log(Level::kInfo, "transmission", "ITransmission disposed");
+            ppp::telemetry::Log(Level::kInfo, "transmission",
+                "ITransmission disposed error=%u handshaked=%d auth_peer=%d auth_enabled=%d pending_items=%d pending_bytes=%d",
+                static_cast<unsigned>(error), handshaked_.load(std::memory_order_acquire) ? 1 : 0,
+                peer_supports_transport_auth_v1_.load(std::memory_order_acquire) ? 1 : 0,
+                peer_enables_transport_auth_v1_.load(std::memory_order_acquire) ? 1 : 0,
+                GetPendingItems(), GetPendingBytes());
             ppp::telemetry::Count("transmission.transport.dispose", 1);
 
             auto self = shared_from_this();

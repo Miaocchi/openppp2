@@ -2642,6 +2642,7 @@ namespace ppp {
 
                                     const std::uint64_t connection_generation =
                                         entry->next_connection_generation + 1;
+                                    const char* failure_reason = nullptr;
                                     const JoinResult status = fast_resume
                                         ? entry->joins.CommitFastResume(entry->session, request,
                                             connection_generation, now, result.response,
@@ -2649,7 +2650,17 @@ namespace ppp {
                                             entry->control.PeerOperationAcknowledged(),
                                             entry->control.LastOperationAllocated(), server_handshake)
                                         : entry->joins.Commit(entry->session, request,
-                                            connection_generation, now, result.response);
+                                            connection_generation, now, result.response,
+                                            nullptr, &failure_reason);
+                                    if (failure_reason) {
+                                        const auto state = entry->session.Snapshot();
+                                        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                                            "join coordinator commit failed reason=%s operation=%u requested_generation=%llu session_generation=%llu session_status=%u carriers=%zu",
+                                            failure_reason, static_cast<unsigned>(request.operation),
+                                            static_cast<unsigned long long>(request.generation),
+                                            static_cast<unsigned long long>(state.generation),
+                                            static_cast<unsigned>(state.status), state.carrier_count);
+                                    }
                                     result.accepted = status == JoinResult::Committed;
                                     if (result.accepted) {
                                         entry->next_connection_generation = connection_generation;
@@ -2669,6 +2680,7 @@ namespace ppp {
                                         result.registration.connection_generation = connection_generation;
                                         result.registration.failover = entry->create_result.failover;
                                         result.registration.resume = request.operation == JoinOperation::Resume;
+                                        result.registration.session = entry;
                                         const ppp::string carrier_key(request.carrier_id.begin(), request.carrier_id.end());
                                         entry->carriers[carrier_key] =
                                             MultipathSessionEntry::Carrier{committed.generation,
@@ -2735,6 +2747,9 @@ namespace ppp {
 
                         if (!read_record(type, payload) || type != static_cast<std::uint8_t>(RecordType::JoinRequest) ||
                             !DecodeJoinRequest(payload.data(), payload.size(), commit_request)) {
+                            ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                                "server join commit request failed type=%u error=%d",
+                                static_cast<unsigned>(type), static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
                             ClearSensitivePayload(payload);
                             return STATUS_ERROR;
                         }
@@ -2745,6 +2760,11 @@ namespace ppp {
                     const bool phase_ok = run_join_phase(commit_request, commit_phase,
                         commit_response, &registration, &replay_control_messages);
                     if (!phase_ok || commit_response.result != JoinResult::Committed) {
+                        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                            "server join commit rejected operation=%u generation=%llu result=%u",
+                            static_cast<unsigned>(commit_request.operation),
+                            static_cast<unsigned long long>(commit_request.generation),
+                            static_cast<unsigned>(commit_response.result));
                         response_payload.clear();
                         if (EncodeJoinResponse(commit_response, response_payload, with_handshake))
                             (void)write_record(RecordType::JoinResponse, response_payload);
@@ -2753,6 +2773,9 @@ namespace ppp {
                     response_payload.clear();
                     if (!EncodeJoinResponse(commit_response, response_payload, with_handshake) ||
                         !write_record(RecordType::JoinResponse, response_payload)) {
+                        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                            "server join commit response failed error=%d",
+                            static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
                         OnMultipathCarrierLeft(logical_id, registration.carrier_id,
                             registration.session_generation, registration.connection_generation);
                         return STATUS_ERROR;
@@ -2801,6 +2824,9 @@ namespace ppp {
                         return posted;
                     });
                 if (!handler_installed || !secured->BeginApplicationIO()) {
+                    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                        "server carrier failed stage=application_io carrier=%s",
+                        carrier_id.c_str());
                     OnMultipathCarrierLeft(logical_id, carrier_id, joined_generation,
                         connection_generation);
                     return STATUS_ERROR;
@@ -2822,6 +2848,10 @@ namespace ppp {
                 bool mux = with_handshake;
                 const Int128 handshake_session_id = with_handshake ? logical_id : secured->HandshakeClient(y, mux);
                 if (handshake_session_id == 0 || handshake_session_id != logical_id) {
+                    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                        "server carrier failed stage=handshake session_match=%u error=%d",
+                        handshake_session_id == logical_id ? 1u : 0u,
+                        static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
                     OnMultipathCarrierLeft(logical_id, carrier_id, joined_generation,
                         connection_generation);
                     ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SessionHandshakeFailed);
@@ -2838,13 +2868,19 @@ namespace ppp {
                     }
                     const int status = Connect(secured, logical_id, y, &registration);
                     if (status < 0) {
+                        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                            "server carrier failed stage=connect status=%d error=%d", status,
+                            static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
                         OnMultipathCarrierLeft(logical_id, carrier_id, joined_generation,
                             connection_generation);
                         return STATUS_ERROR;
                     }
                     return status;
                 }
-                if ((exchanger != nullptr) != registration.resume) {
+                if (!exchanger && registration.resume) {
+                    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "multipath",
+                        "server carrier failed stage=resume_consistency exchanger=%u resume=%u",
+                        exchanger ? 1u : 0u, registration.resume ? 1u : 0u);
                     OnMultipathCarrierLeft(logical_id, carrier_id, joined_generation,
                         connection_generation);
                     ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SessionHandshakeFailed);
@@ -2852,7 +2888,9 @@ namespace ppp {
                 }
 
                 struct ClaimResult final { bool claimed = false; } claim;
-                if (!RunOnMultipathOwner(entry->owner_context, entry->owner_strand, y,
+                // The claim guards creation. An existing exchanger serializes
+                // primary attachment through its own carrier mutex.
+                if (!exchanger && (!RunOnMultipathOwner(entry->owner_context, entry->owner_strand, y,
                     [entry]() noexcept {
                         ClaimResult result;
                         const auto state = entry->session.Snapshot().status;
@@ -2861,7 +2899,7 @@ namespace ppp {
                             result.claimed = true;
                         }
                         return result;
-                    }, claim) || !claim.claimed) {
+                    }, claim) || !claim.claimed)) {
                     OnMultipathCarrierLeft(logical_id, carrier_id, joined_generation,
                         connection_generation);
                     return STATUS_ERROR;
@@ -3154,10 +3192,21 @@ namespace ppp {
 
                 bool fresh = false;
                 VirtualEthernetExchangerPtr channel = GetExchanger(session_id);
+                const auto multipath_entry = multipath_carrier != nullptr
+                    ? multipath_carrier->session.lock() : MultipathSessionEntryPtr();
+                if (multipath_carrier != nullptr) {
+                    SynchronizedObjectScope scope(syncobj_);
+                    const auto current = multipath_sessions_.find(session_id);
+                    if (!multipath_entry || current == multipath_sessions_.end() ||
+                        current->second != multipath_entry ||
+                        (channel && multipath_entry->exchanger.lock() != channel)) {
+                        return false;
+                    }
+                }
                 if (multipath_carrier != nullptr && channel == nullptr && multipath_carrier->resume)
                     return false;
                 if (multipath_carrier != nullptr && channel != nullptr) {
-                    if (!multipath_carrier->resume || !channel->OnMultipathCarrierStarted(transmission))
+                    if (!channel->OnMultipathCarrierStarted(transmission))
                         return false;
                 }
                 elif(NULLPTR != channel) {
@@ -3364,10 +3413,23 @@ namespace ppp {
                     ppp::telemetry::Log(Level::kInfo, "server", "session accepted");
                 }
 
+                const auto abandon_establish = [&]() noexcept {
+                    if (multipath_carrier != nullptr && !fresh) {
+                        channel->OnMultipathCarrierStopped(transmission);
+                    }
+                    else {
+                        DeleteExchanger(channel.get());
+                    }
+                    return false;
+                };
                 if (multipath_carrier != nullptr) {
+                    if (fresh) {
+                        SynchronizedObjectScope scope(syncobj_);
+                        multipath_entry->exchanger = channel;
+                    }
                     auto secured = std::dynamic_pointer_cast<ppp::transmissions::MultipathTransmission>(transmission);
                     ITransmissionPtr mux_stream = secured ? secured->CreateMuxSubchannel() : ITransmissionPtr();
-                    if (!mux_stream) return false;
+                    if (!mux_stream) return abandon_establish();
                     MultipathCarrierRegistration mux_registration = *multipath_carrier;
                     // The primary subchannel shares the authenticated carrier
                     // identity but does not own the underlying registration.
@@ -3384,7 +3446,7 @@ namespace ppp {
                                 if (result < 0) mux_stream->Dispose();
                             })) {
                         mux_stream->Dispose();
-                        return false;
+                        return abandon_establish();
                     }
                 }
 
@@ -3454,8 +3516,7 @@ namespace ppp {
                 }
 
                 if (!run) {
-                    DeleteExchanger(channel.get());
-                    return false;
+                    return abandon_establish();
                 }
 
                 VirtualEthernetLoggerPtr logger = GetLogger();
@@ -3501,6 +3562,17 @@ namespace ppp {
                     if (NULLPTR == exchanger) {
                         ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SessionNotFound);
                         return STATUS_ERROR;
+                    }
+
+                    if (multipath_carrier != nullptr) {
+                        const auto entry = multipath_carrier->session.lock();
+                        SynchronizedObjectScope scope(syncobj_);
+                        const auto current = multipath_sessions_.find(session_id);
+                        if (!entry || current == multipath_sessions_.end() ||
+                            current->second != entry || entry->exchanger.lock() != exchanger) {
+                            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SessionNotFound);
+                            return STATUS_ERROR;
+                        }
                     }
 
                     ITransmissionPtr owner = exchanger->GetTransmission();

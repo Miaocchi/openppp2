@@ -310,6 +310,8 @@ namespace vmux {
             explicit tx_completion(const PostInternalAsynchronousCallback& callback) noexcept
                 : callback_(callback) {}
 
+            bool                                                                    retained_for_replay = false; // VMUX strand only.
+
             void                                                                    Finish(bool successed) noexcept {
                 PostInternalAsynchronousCallback callback;
                 {
@@ -484,6 +486,9 @@ namespace vmux {
         using PoolGrowCallback = ppp::function<bool(uint64_t)>;
         void set_pool_grow_callback(PoolGrowCallback cb) noexcept { pool_grow_ = std::move(cb); }
         uint16_t get_pool_target() noexcept {
+            if (multipath_scheduler_policy_.load(std::memory_order_acquire) == 1) {
+                return status_.max_connections;
+            }
             const auto target = pool_target_.load(std::memory_order_acquire);
             return std::max({target, get_pool_path_floor(), get_pool_floor()});
         }
@@ -805,7 +810,7 @@ namespace vmux {
         /** @brief Retain a just-sent reliable frame in the retransmit buffer (strand-affine). @return true when this was the first send of the frame. */
         bool                                                                        track_sent_frame(const std::shared_ptr<Byte>& packet, int packet_length, uint64_t now, uint16_t link_id = 0, vmux_linklayer* link = nullptr) noexcept;
         /** @brief Record ACK/FEC state for one inbound frame before dispatch (strand-affine). */
-        void                                                                        note_inbound_reliability_frame(const vmux_linklayer_ptr& linklayer, const std::shared_ptr<Byte>& frame, vmux_hdr* h, int length, uint64_t now) noexcept;
+        void                                                                        note_inbound_reliability_frame(const vmux_linklayer_ptr& linklayer, const std::shared_ptr<Byte>& frame, vmux_hdr* h, int length, uint64_t now, bool fec_recovered = false) noexcept;
         /** @brief Latch the negotiated reliability/FEC flags and their config bounds (pre-establishment). */
         void                                                                        latch_reliability(bool agreed_reliability, bool agreed_fec) noexcept;
         /** @brief Schedule every unacked frame last sent on an exited carrier for re-send (strand-affine). */
@@ -932,7 +937,8 @@ namespace vmux {
          *          dead link are re-injected on the survivors; without it they are
          *          lost (multi-link is throughput/latency, not HA).
          */
-        void                                                                        on_link_exit(const vmux_linklayer_ptr& linklayer, const char* reason) noexcept;
+        void                                                                        on_link_exit(const vmux_linklayer_ptr& linklayer, const char* reason,
+            std::uint32_t error_code = 0) noexcept;
         /** @brief Count handshake-complete non-retiring carriers (strand-affine). */
         size_t                                                                      count_live_carriers(const vmux_linklayer_ptr& except = NULLPTR) const noexcept;
         /** @brief True when this whole frame fits both local scheduling and logical write-queue credit. */
@@ -1171,6 +1177,8 @@ namespace vmux {
         uint64_t                                                                    pool_acked_payload_bytes_ = 0; ///< Payload bytes ACKed across all carriers.
         std::atomic<int>                                                            multipath_scheduler_policy_{-1};
         ppp::app::multipath::PathScheduler                                          multipath_scheduler_{10};
+        uint64_t                                                                    failover_carrier_generation_ = 0; ///< Selected carrier attachment, VMUX strand only.
+        uint16_t                                                                    failover_carrier_id_ = 0; ///< Zero until failover selects its first carrier.
         uint64_t                                                                    scheduler_selection_sequence_ = 0;
         uint64_t                                                                    bandwidth_reprobe_after_ms_ = 0;
         uint64_t                                                                    bandwidth_pressure_since_ms_ = 0;

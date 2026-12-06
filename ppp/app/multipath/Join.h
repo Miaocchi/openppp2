@@ -78,7 +78,8 @@ public:
     JoinResult Commit(SessionState& session, const JoinRequest& request,
                       std::uint64_t connection_generation, TimePoint now,
                       JoinResponse& response,
-                      const SessionPathBinding* binding = nullptr) noexcept;
+                      const SessionPathBinding* binding = nullptr,
+                      const char** failure_reason = nullptr) noexcept;
     JoinResult CommitFastResume(SessionState& session, const JoinRequest& request,
         std::uint64_t connection_generation, TimePoint now, JoinResponse& response,
         std::uint64_t server_committed_operation_sequence,

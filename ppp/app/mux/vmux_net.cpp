@@ -12,6 +12,7 @@
 #include <openssl/crypto.h>
 #include <ppp/diagnostics/Error.h>
 #include <ppp/diagnostics/Telemetry.h>
+#include <ppp/cryptography/noise/MultipathSecureChannel.h>
 
 #include "ppp/collections/Dictionary.h"
 
@@ -1741,16 +1742,44 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         int length, bool new_payload, uint16_t avoid_link,
         ppp::app::mux::TcpIntent intent) noexcept {
         const int multipath_policy = multipath_scheduler_policy_.load(std::memory_order_acquire);
+        const bool failover = multipath_policy == 1;
+        if (!failover) {
+            failover_carrier_id_ = 0;
+        }
         if (multipath_policy >= 0) {
             using Scheduler = ppp::app::multipath::PathScheduler;
             std::vector<Scheduler::Candidate> candidates;
             candidates.reserve(rx_links_.size());
-            std::uint16_t preferred = std::numeric_limits<std::uint16_t>::max();
+            const vmux_linklayer* preferred = nullptr;
+            const vmux_linklayer* selected_failover = nullptr;
             size_t live_carriers = 0;
             for (const auto& link : rx_links_) {
-                if (!is_linklayer_active(link)) continue;
-                preferred = std::min(preferred, link->id_);
+                if (!is_linklayer_active(link) || link->id_ == 0) continue;
                 ++live_carriers;
+                if (failover && link->id_ == avoid_link) continue;
+                if (failover && link->id_ == failover_carrier_id_ &&
+                    link->generation_ == failover_carrier_generation_) {
+                    selected_failover = link.get();
+                }
+                // After a loss, prefer an existing attachment over a new
+                // carrier that may already have reused the failed carrier ID.
+                if (!preferred) {
+                    preferred = link.get();
+                    continue;
+                }
+                const bool compare_generations = failover_carrier_id_ != 0 &&
+                    link->generation_ != preferred->generation_;
+                if (compare_generations ? link->generation_ < preferred->generation_
+                                        : link->id_ < preferred->id_) {
+                    preferred = link.get();
+                }
+            }
+            if (selected_failover) {
+                preferred = selected_failover;
+            }
+            if (failover && preferred) {
+                failover_carrier_id_ = preferred->id_;
+                failover_carrier_generation_ = preferred->generation_;
             }
             const bool adaptive_payload = multipath_policy == 0 && reliability_on_ && new_payload;
             const bool large_latency_payload = intent_routing_enabled() && ordering_mode_ == ordering_flow_v2 &&
@@ -1811,7 +1840,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     send_credit = std::min(send_credit, limit - std::min(limit, telemetry.wire_inflight_bytes));
                 }
                 Scheduler::Candidate candidate = Scheduler::ProjectCandidate(link->id_,
-                    control_snapshot, now, send_credit, link->id_ == preferred);
+                    control_snapshot, now, send_credit, link.get() == preferred);
                 candidate.path_id = link->path_id_;
                 candidate.intent_probe_rtt_ms = link->intent_path_probe_.RecentRttMs(now);
                 candidate.intent_probe_timed_out = link->intent_path_probe_.TimedOut(now, link->last_delivery_ack_ms_);
@@ -2046,7 +2075,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             }
 
             multipath_scheduler_.SetProbeDiagnosticsEnabled(trace_enabled);
-            auto selected = multipath_scheduler_.Select(multipath_policy == 1
+            auto selected = multipath_scheduler_.Select(failover
                 ? Scheduler::Policy::Failover : Scheduler::Policy::Adaptive,
                 candidates, now, static_cast<std::uint64_t>(std::max(0, length)));
             if (intent_filter && selected.status != Scheduler::Status::Selected) {
@@ -2225,7 +2254,8 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         return tx_send_on(linklayer, packet);
     }
 
-    void vmux_net::on_link_exit(const vmux_linklayer_ptr& linklayer, const char* reason) noexcept {
+    void vmux_net::on_link_exit(const vmux_linklayer_ptr& linklayer, const char* reason,
+        std::uint32_t error_code) noexcept {
         if (base_.disposed_.load(std::memory_order_acquire)) {
             return;
         }
@@ -2245,6 +2275,13 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         const char* why = (reason != NULLPTR && reason[0] != '\0') ? reason : "unspecified";
         const size_t remaining = count_live_carriers(linklayer);
 
+        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+            "carrier removal path=%s link=%u reason=%s error=%u planned=%d remaining=%u session=%llu",
+            linklayer ? linklayer->path_id_.c_str() : "", linklayer ? static_cast<unsigned>(linklayer->id_) : 0u,
+            why, static_cast<unsigned>(error_code), planned_retirement ? 1 : 0,
+            static_cast<unsigned>(remaining),
+            static_cast<unsigned long long>(multipath_runtime_session_id_.load(std::memory_order_acquire)));
+
         remove_linklayer(linklayer);
         rx_forget_paused_link(linklayer);
         if (NULLPTR != linklayer && NULLPTR != linklayer->connection) {
@@ -2255,13 +2292,27 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             linklayer->connection->Dispose();
         }
 
+        if (reliability_on_ && (remaining != 0 ||
+            carrier_resume_enabled_.load(std::memory_order_acquire))) {
+            // A queued ACK may have died with this carrier. If the peer is
+            // parked on its send window, no new data will trigger another ACK.
+            for (const auto& [cid, tracker] : ack_trackers_) {
+                if (!tracker.empty()) {
+                    ack_pending_cids_.emplace(cid);
+                }
+            }
+            ack_partial_pending_ = !ack_pending_cids_.empty();
+        }
+
         if (remaining == 0) {
             if (carrier_resume_enabled_.load(std::memory_order_acquire)) {
-                const std::uint64_t grace = carrier_resume_grace_ms_.load(std::memory_order_acquire);
-                carrier_resume_deadline_ms_.store(now_tick() + grace, std::memory_order_release);
-                ppp::telemetry::Count("mux.link.exit.resume_window", 1);
-                ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
-                    "last carrier exited; retaining session for bounded resume window");
+                if (carrier_resume_deadline_ms_.load(std::memory_order_acquire) == 0) {
+                    const std::uint64_t grace = carrier_resume_grace_ms_.load(std::memory_order_acquire);
+                    carrier_resume_deadline_ms_.store(now_tick() + grace, std::memory_order_release);
+                    ppp::telemetry::Count("mux.link.exit.resume_window", 1);
+                    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                        "last carrier exited; retaining session for bounded resume window");
+                }
                 reinject_link_inflight(linklayer, now_tick());
                 process_tx_all_packets();
                 return;
@@ -2630,9 +2681,10 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
         if (frame_trace) frame_trace->Event("tx_post", trace_now_us(), packet_length);
         bool posted = vmux_post_exec(context, strand,
-            [self, transmission, context, strand, packet, packet_length, on_completely, trace_enabled, frame_trace]() noexcept {
+            [self, transmission, context, strand, packet, packet_length, linklayer, on_completely, trace_enabled, frame_trace]() noexcept {
                 const std::uint64_t write_start_us = trace_enabled ? trace_now_us() : 0;
                 if (frame_trace) frame_trace->Event("write_start", trace_now_us(), packet_length);
+                ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::Success);
                 bool forwarding =
                     transmission->Write(packet.get(), packet_length,
                         [self, context, strand, on_completely, write_start_us](bool ok) noexcept {
@@ -2640,6 +2692,11 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                         });
 
                 if (!forwarding) {
+                    ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                        "carrier write submission rejected link=%u bytes=%d error=%d pending_items=%d pending_bytes=%d",
+                        static_cast<unsigned>(linklayer->id_), packet_length,
+                        static_cast<int>(ppp::diagnostics::GetLastErrorCode()),
+                        transmission->GetPendingItems(), transmission->GetPendingBytes());
                     on_completely(false, 0);
                 }
             });
@@ -2684,6 +2741,36 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             return false;
         }
 
+        // The transmission queue counts framed writes after the carrier strand
+        // receives them. The drain state also counts writes still posted to
+        // that strand. Reserve room for those before posting another frame.
+        const int pending_items = transmission->GetPendingItems();
+        const int pending_bytes = transmission->GetPendingBytes();
+        const int max_pending_items = transmission->GetMaxPendingItems();
+        const int max_pending_bytes = transmission->GetMaxPendingBytes();
+        const auto outstanding_writes = linklayer->drain_.inflight();
+        const std::size_t secure_records = (static_cast<std::size_t>(packet_length) +
+            ppp::cryptography::noise::MultipathRecordMaxPlaintext - 1) /
+            ppp::cryptography::noise::MultipathRecordMaxPlaintext;
+        const std::size_t secure_bytes = static_cast<std::size_t>(packet_length) +
+            secure_records * ppp::cryptography::noise::MultipathRecordOverhead;
+        const bool items_full = max_pending_items > 0 &&
+            (pending_items >= max_pending_items ||
+                outstanding_writes >= static_cast<std::size_t>(max_pending_items));
+        const bool bytes_full = max_pending_bytes > 0 &&
+            (pending_bytes >= max_pending_bytes ||
+                secure_bytes > static_cast<std::size_t>(max_pending_bytes - pending_bytes));
+        if (items_full || bytes_full) {
+            ppp::telemetry::Count("mux.link.write_queue_backpressure", 1);
+            ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                "write queue backpressure path=%s link=%u packet=%d outstanding_writes=%zu pending_items=%d max_items=%d pending_bytes=%d max_bytes=%d",
+                linklayer->path_id_.c_str(), static_cast<unsigned>(linklayer->id_),
+                packet_length, outstanding_writes, pending_items,
+                max_pending_items, pending_bytes, max_pending_bytes);
+            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::AsyncWriteQueueBackpressure);
+            return false;
+        }
+
         std::shared_ptr<vmux_net> self = weak_from_this().lock();
         if (NULLPTR == self) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::SessionDisposed);
@@ -2715,36 +2802,43 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             [self, this, linklayer, completion, write, accounted_length](bool ok) noexcept {
                 // Decrement in-flight first; this completion is accounted regardless
                 // of what follows. Runtime removal checks inflight_ == 0 to retire.
-                if (!linklayer->drain_.CompleteWrite(write)) {
-                    self->finish_tx_completion(completion, ok);
-                    return;
+                const bool accounted = linklayer->drain_.CompleteWrite(write);
+                if (accounted) {
+                    linklayer->queued_bytes_ = (size_t)accounted_length <= linklayer->queued_bytes_
+                        ? linklayer->queued_bytes_ - (size_t)accounted_length : 0;
                 }
 
-                if ((size_t)accounted_length <= linklayer->queued_bytes_) {
-                    linklayer->queued_bytes_ -= (size_t)accounted_length;
-                }
-                else {
-                    linklayer->queued_bytes_ = 0;
-                }
-
-                if (!ok && completion && completion->retained_payload_key != 0) {
-                    if (!base_.disposed_.load(std::memory_order_acquire) && !close_requested()) {
+                if (!ok) {
+                    if (accounted && !base_.disposed_.load(std::memory_order_acquire) && !self->close_requested()) {
                         on_link_exit(linklayer, "write_failed");
                     }
-                    // The bounded retransmit window already owns this PUSH.
-                    // Closing the application stream here would discard later
-                    // bytes even if another carrier delivers the original DSN.
-                    const auto socket = get_connection(ppp::app::mux::MuxRetransmitBuffer::KeyCid(
-                        completion->retained_payload_key));
-                    const bool accepted = !close_requested() && socket && !socket->status_.fin_;
-                    if (accepted) {
-                        ppp::telemetry::Count("mux.rtx.write_recovered", 1);
+                    // The VMUX owns this frame until ACK or stream teardown.
+                    // A failing local write must not close the stream and erase
+                    // its retransmit state while the frame can still be replayed.
+                    // A flow_v2 PUSH is owned by the bounded retransmit window:
+                    // its DSN may travel on another carrier, so closing the
+                    // application stream here would discard later bytes even if
+                    // the original is delivered. Any other retained frame is
+                    // owned by carrier-level replay instead.
+                    if (completion && completion->retained_payload_key != 0) {
+                        const auto socket = get_connection(ppp::app::mux::MuxRetransmitBuffer::KeyCid(
+                            completion->retained_payload_key));
+                        const bool accepted = !close_requested() && socket && !socket->status_.fin_;
+                        if (accepted) {
+                            ppp::telemetry::Count("mux.rtx.write_recovered", 1);
+                        }
+                        self->finish_tx_completion(completion, accepted);
+                        return;
                     }
-                    self->finish_tx_completion(completion, accepted);
+                    const bool can_replay = completion && completion->retained_for_replay &&
+                        !base_.disposed_.load(std::memory_order_acquire) && !self->close_requested();
+                    self->finish_tx_completion(completion, can_replay);
                     return;
                 }
-
                 self->finish_tx_completion(completion, ok);
+                if (!accounted) {
+                    return;
+                }
 
                 // Teardown guard: a send may complete after the session has been
                 // finalized (link flap, idle timeout, or peer close). finalize()
@@ -2762,12 +2856,6 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 // frames continue on the remaining links.
                 if (linklayer->drain_.retiring()) {
                     process_tx_all_packets();
-                    return;
-                }
-
-                if (!ok) {
-                    // Local write failed: isolate this carrier when others remain.
-                    on_link_exit(linklayer, "write_failed");
                     return;
                 }
 
@@ -2809,6 +2897,12 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             }
             const uint64_t sent_now = now_tick();
             if (track_sent_frame(packet, packet_length, sent_now, linklayer->id_, linklayer.get())) {
+                // Two independent replay owners, both set on the same frame:
+                // flow_v2 PUSH payloads are tracked by the bounded retransmit
+                // window (payload key -> completion), while any other frame that
+                // reached a named carrier is owned by carrier-level replay.
+                // The completion callback prefers the payload-key path and falls
+                // back to the replay flag.
                 if (completion && ordering_mode_ == ordering_flow_v2 && cmd == cmd_push) {
                     const auto* header = reinterpret_cast<const vmux_hdr*>(packet.get());
                     const auto key = ppp::app::mux::MuxRetransmitBuffer::Key(
@@ -2818,6 +2912,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     if (pending_tx_completions_.find(completion) != pending_tx_completions_.end()) {
                         pending_payload_tx_completions_.emplace(key, completion);
                     }
+                }
+                if (completion && linklayer->id_ != 0) {
+                    completion->retained_for_replay = true;
                 }
                 fec_note_sent(packet, packet_length, sent_now);
             }
@@ -2922,10 +3019,11 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                  * so reading the queues/link containers here is race-free.
                  */
                 if (!base_.disposed_.load(std::memory_order_acquire)) {
-                    // flow-v2: advance any per-connection gap whose wait timed out so a
-                    // permanently lost frame cannot stall that connection's delivery.
-                    flow_evict_expired(now);
-                    compat_evict_expired(now);
+                    // No carrier can repair a gap during the bounded resume window.
+                    if (!carrier_resume_pending) {
+                        flow_evict_expired(now);
+                        compat_evict_expired(now);
+                    }
 
                     // turbo dynamic pool: dispose any carrier link that finished
                     // retiring (its in-flight writes drained to 0) since last tick.
@@ -2955,7 +3053,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     // their own priority queue, so this only triggers on a genuine
                     // data-path wedge.
                     size_t tx_depth = tx_data_frames_;
-                    if (tx_depth >= tx_queue_high_water_) {
+                    if (!carrier_resume_pending && tx_depth >= tx_queue_high_water_) {
                         if (tx_backlog_since_ == 0) {
                             tx_backlog_since_ = now;
                         }
@@ -3664,6 +3762,8 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             fx.flow_rx_next_ = 1; // Sender DSNs are session-local and start at one.
         }
 
+        // ACK only after delivery or reorder admission. A dropped frame must
+        // stay in the sender's retransmit buffer.
         const auto source = linklayer && !fec_recovered ? linklayer->path_runtime_counters_ : nullptr;
         if (seq == fx.flow_rx_next_) {
             // In-order: deliver immediately, then replay any contiguous buffered frames.
@@ -3696,6 +3796,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             rx_maybe_resume();
             active(now);
             linklayer_update(linklayer);
+            note_inbound_reliability_frame(linklayer, owner, h, length, now, fec_recovered);
             return true;
         }
         elif(packet_less<uint32_t>::after(seq, fx.flow_rx_next_)) {
@@ -3703,6 +3804,13 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             if (length < (int)sizeof(vmux_hdr) || length > (int)(sizeof(vmux_hdr) + max_buffers_size)) {
                 ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::ProtocolFrameInvalid);
                 return false;
+            }
+
+            if (fx.flow_reorder_.Contains(seq)) {
+                active(now);
+                linklayer_update(linklayer);
+                note_inbound_reliability_frame(linklayer, owner, h, length, now, fec_recovered);
+                return true;
             }
 
             // A single frame larger than the whole per-connection cap can never be
@@ -3805,15 +3913,19 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     rx_pause_link(linklayer);
                 }
             }
-            // Duplicate future DSN (or other non-overflow reject): keep original, drop duplicate.
-
             active(now);
             linklayer_update(linklayer);
+            if (inserted) {
+                note_inbound_reliability_frame(linklayer, owner, h, length, now, fec_recovered);
+            }
             return true;
         }
         else {
             // Stale/duplicate (before flow_rx_next_): drop, not an error.
             active(now);
+            if (packet_less<uint32_t>::after(fx.flow_rx_next_, seq)) {
+                note_inbound_reliability_frame(linklayer, owner, h, length, now, fec_recovered);
+            }
             return true;
         }
     }
@@ -3840,6 +3952,12 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             flow_rx_context& fx = it->second;
             if (!fx.flow_reorder_.empty() && fx.oldest_buffered_tick_ != 0 &&
                 (now - fx.oldest_buffered_tick_) > gap_timeout) {
+                uint32_t first_buffered = 0;
+                fx.flow_reorder_.FirstSequence(fx.flow_rx_next_, first_buffered);
+                ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                    "receive gap cid=%u expected_dsn=%u first_buffered_dsn=%u buffered_bytes=%zu age_ms=%llu",
+                    (unsigned)it->first, (unsigned)fx.flow_rx_next_, (unsigned)first_buffered,
+                    fx.flow_reorder_.buffered_bytes(), (unsigned long long)(now - fx.oldest_buffered_tick_));
                 expired.emplace_back(it->first);
             }
         }
@@ -3940,7 +4058,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         start_reliability_timer();
     }
 
-    void vmux_net::note_inbound_reliability_frame(const vmux_linklayer_ptr& linklayer, const std::shared_ptr<Byte>& frame, vmux_hdr* h, int length, uint64_t now) noexcept {
+    void vmux_net::note_inbound_reliability_frame(const vmux_linklayer_ptr& linklayer, const std::shared_ptr<Byte>& frame, vmux_hdr* h, int length, uint64_t now, bool fec_recovered) noexcept {
         if (!reliability_on_ || NULLPTR == h) {
             return;
         }
@@ -3958,7 +4076,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 return;
             }
             note_ack_pending(cid, seq, now);
-            fec_note_received(linklayer, cid, seq, frame, length, now);
+            if (!fec_recovered) {
+                fec_note_received(linklayer, cid, seq, frame, length, now);
+            }
         }
         else {
             // compat: every sequenced frame shares the global space (cid 0).
@@ -4515,8 +4635,10 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             if (multipath_scheduler_policy_.load(std::memory_order_acquire) == 0 &&
                 count_live_carriers({}) > 1) {
                 for (const auto& link : rx_links_) {
-                    if (link && link->id_ == entry->last_link_id && link->last_stall_check_ms_ != 0 &&
-                        link->last_stall_check_ms_ >= link->last_rtt_sample_ms_) {
+                    if (link && link->id_ == entry->last_link_id &&
+                        ((entry->attempts == 0 && entry->gap_observed_tick != 0) ||
+                         (link->last_stall_check_ms_ != 0 &&
+                         link->last_stall_check_ms_ >= link->last_rtt_sample_ms_))) {
                         avoid_link = link->id_;
                         break;
                     }
@@ -4614,16 +4736,25 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
     void vmux_net::collect_stalled_link_retries(uint64_t now) noexcept {
         if (multipath_scheduler_policy_.load(std::memory_order_acquire) != 0 ||
-            !rtx_pending_.empty()) return;
+            !rtx_pending_.empty() || count_live_carriers({}) < 2) return;
 
         for (const auto& link : rx_links_) {
             if (!is_linklayer_active(link) || link->id_ == 0 || rtx_.LinkBytes(link->id_) == 0) continue;
             if (link->intent_path_probe_.TimedOut(now, link->last_delivery_ack_ms_)) continue;
             const auto start = std::max(link->last_rtt_sample_ms_, link->first_delivery_send_tick_);
             const auto threshold = std::max<uint64_t>(1500, 4 * current_pto(link));
-            if (start == 0 || now - start < threshold ||
-                (link->last_stall_check_ms_ != 0 &&
-                 now - link->last_stall_check_ms_ < 4 * PPP_MUX_RELIABILITY_TIMER_MS)) continue;
+            if (link->last_stall_check_ms_ != 0 &&
+                now - link->last_stall_check_ms_ < 4 * PPP_MUX_RELIABILITY_TIMER_MS) continue;
+
+            // A trickle of ACKs can keep the carrier-wide clock moving while
+            // an individual flow is stuck behind an older missing DSN. Age only
+            // holes that a later ACK already observed, using a tighter bound
+            // than the conservative carrier-wide stall gate below.
+            const auto gap_threshold = std::max<uint64_t>(500, 2 * link->min_rtt_ms_);
+            rtx_.CollectExpired(now, gap_threshold, std::max<uint64_t>(gap_threshold, PPP_MUX_RELIABILITY_PTO_MAX),
+                PPP_MUX_RELIABILITY_RXT_BURST, rtx_pending_, link->id_, true);
+            if (!rtx_pending_.empty()) return;
+            if (start == 0 || now - start < threshold) continue;
 
             // Cross-carrier reordering alone does not trigger a retry.
             // Require a stalled ACK clock and recent ACKs on a different carrier.
@@ -4979,7 +5110,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                         ntohl(rh->connection_id) == want.connection_id &&
                         ntohl(rh->seq) == want.sequence) {
                         ppp::telemetry::Count("mux.fec.recovered", 1);
-                        note_ack_pending(want.connection_id, want.sequence, now);
+                        if (ordering_mode_ != ordering_flow_v2) {
+                            note_ack_pending(want.connection_id, want.sequence, now);
+                        }
                         const bool delivered = (ordering_mode_ == ordering_flow_v2)
                             ? packet_input_flow(linklayer, rh, recovered_length, now, recovered, true)
                             : packet_input_unorder(linklayer, rh, recovered_length, now, recovered, true);
@@ -5744,8 +5877,31 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             ? ppp::app::mux::TcpIntent::Latency
             : ppp::app::mux::TcpIntent::Unknown;
         while (!tx_ctrl_queue_.empty() && budget > 0) {
-            vmux_linklayer_ptr linklayer = tx_link_pick(tx_ctrl_queue_.front().length,
-                false, 0, control_intent);
+            const auto& packet = tx_ctrl_queue_.front();
+            vmux_linklayer_ptr linklayer;
+            if (multipath_scheduler_policy_.load(std::memory_order_acquire) == 1 &&
+                packet.buffer && packet.length >= static_cast<int>(sizeof(vmux_hdr)) &&
+                reinterpret_cast<const vmux_hdr*>(packet.buffer.get())->cmd == cmd_ack) {
+                // The peer can switch its sending carrier before our preferred
+                // carrier disconnects. Return ACKs over a carrier with recent
+                // ingress and write credit without changing the data preference.
+                uint64_t newest_ingress = 0;
+                for (const auto& candidate : tx_links_) {
+                    if (!is_linklayer_active(candidate) || candidate->id_ == 0 ||
+                        !link_has_byte_credit(candidate, packet.length)) continue;
+                    const auto ingress = candidate->last_active_.load(std::memory_order_acquire);
+                    if (ingress > newest_ingress ||
+                        (linklayer && ingress == newest_ingress && candidate->queued_bytes_ < linklayer->queued_bytes_)) {
+                        newest_ingress = ingress;
+                        linklayer = candidate;
+                    }
+                }
+            }
+            if (!linklayer) {
+                // Normal steering still honours the control intent so feedback
+                // is not pinned to a carrier whose reverse direction is busy.
+                linklayer = tx_link_pick(packet.length, false, 0, control_intent);
+            }
             if (NULLPTR == linklayer) {
                 return true; // no credit right now; a completion will re-drive us.
             }
@@ -6027,6 +6183,26 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                                     return false;
                                 }
 
+                                const uint64_t resume_deadline = carrier_resume_deadline_ms_.load(std::memory_order_acquire);
+                                if (resume_deadline != 0) {
+                                    const uint64_t now = now_tick();
+                                    if (now >= resume_deadline) {
+                                        close_exec();
+                                        return false;
+                                    }
+                                    carrier_resume_deadline_ms_.store(0, std::memory_order_release);
+                                    active(now);
+                                    // Allow a full repair interval after a replacement starts forwarding.
+                                    for (auto& entry : flows_) {
+                                        if (entry.second.oldest_buffered_tick_ != 0) {
+                                            entry.second.oldest_buffered_tick_ = now;
+                                        }
+                                    }
+                                    if (rx_gap_oldest_tick_ != 0) {
+                                        rx_gap_oldest_tick_ = now;
+                                    }
+                                    tx_backlog_since_ = 0;
+                                }
                                 tx_link_offer(added);
                                 linklayer_update(added);
                                 if (!process_tx_all_packets()) {
@@ -6038,14 +6214,19 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                             });
                     }
 
+                    std::uint32_t forwarding_error = 0;
                     if (ok) {
-                        (void)forwarding(added, y);
+                        const bool forwarded = forwarding(added, y);
+                        if (!forwarded) {
+                            forwarding_error = static_cast<std::uint32_t>(
+                                ppp::diagnostics::GetLastErrorCode());
+                        }
                     }
 
                     // Runtime grow links share on_link_exit: isolate when others live.
                     vmux_post_exec(context_, strand_,
-                        [self, this, added]() noexcept {
-                            on_link_exit(added, "runtime_forwarding_end");
+                        [self, this, added, forwarding_error]() noexcept {
+                            on_link_exit(added, "runtime_forwarding_end", forwarding_error);
                             return true;
                         });
                 };
@@ -6099,14 +6280,19 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
             auto process =
                 [self, this, linklayer, connection_id, connection_context, connection_strand](ppp::coroutines::YieldContext& y) noexcept {
+                    std::uint32_t forwarding_error = 0;
                     if (handshake(linklayer, connection_id, y)) {
-                        forwarding(linklayer, y);
+                        const bool forwarded = forwarding(linklayer, y);
+                        if (!forwarded) {
+                            forwarding_error = static_cast<std::uint32_t>(
+                                ppp::diagnostics::GetLastErrorCode());
+                        }
                     }
 
                     // Carrier exit: isolate if other live carriers remain.
                     vmux_post_exec(context_, strand_,
-                        [self, this, linklayer]() noexcept {
-                            on_link_exit(linklayer, "forwarding_end");
+                        [self, this, linklayer, forwarding_error]() noexcept {
+                            on_link_exit(linklayer, "forwarding_end", forwarding_error);
                             return true;
                         });
                 };
@@ -6301,8 +6487,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
     void vmux_net::turbo_controller_tick(uint64_t now) noexcept {
         using namespace ppp::app::multipath;
+        const int multipath_policy = multipath_scheduler_policy_.load(std::memory_order_acquire);
         if (base_.server_or_client_ || !pool_grow_ || !base_.established_ || base_.disposed_ ||
-            (!is_pool_lazy() && (!turbo_ || multipath_scheduler_policy_.load() >= 0))) return;
+            multipath_policy == 1 || (!is_pool_lazy() && (!turbo_ || multipath_policy >= 0))) return;
         PoolSample s;
         s.now = now;
         s.floor = std::max(get_pool_floor(), get_pool_path_floor());
@@ -6484,9 +6671,11 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             SynchronizationObjectScope __SCOPE__(syncobj_);
             if (base_.disposed_ || linklayer->drain_.retiring()) return false;
             linklayer->handshake_complete_ = true;
-            carrier_resume_deadline_ms_.store(0, std::memory_order_release);
-            if (!base_.established_ && status_.opened_connections < get_pool_floor()) {
-                status_.opened_connections++;
+            if (!base_.established_) {
+                carrier_resume_deadline_ms_.store(0, std::memory_order_release);
+                if (status_.opened_connections < get_pool_floor()) {
+                    status_.opened_connections++;
+                }
             }
             refresh_runtime_active_links();
         }
@@ -6583,8 +6772,22 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
             std::shared_ptr<Byte> buffer_memory = linklayer_transmission->Read(y, buffer_size);
             const std::uint64_t trace_read_done_us = trace_enabled ? trace_now_us() : 0;
-            if (NULLPTR == buffer_memory || buffer_size < sizeof(vmux_hdr)) {
+            if (NULLPTR == buffer_memory) {
+                if (ppp::diagnostics::ErrorCode::Success == ppp::diagnostics::GetLastErrorCode()) {
+                    ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::TunnelReadFailed);
+                }
+                ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                    "carrier read failed path=%s link=%u bytes=%d error=%u",
+                    linklayer->path_id_.c_str(), static_cast<unsigned>(linklayer->id_), buffer_size,
+                    static_cast<unsigned>(ppp::diagnostics::GetLastErrorCode()));
+                break;
+            }
+            if (buffer_size < sizeof(vmux_hdr)) {
                 ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::ProtocolFrameInvalid);
+                ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                    "carrier read failed path=%s link=%u bytes=%d error=%u",
+                    linklayer->path_id_.c_str(), static_cast<unsigned>(linklayer->id_), buffer_size,
+                    static_cast<unsigned>(ppp::diagnostics::GetLastErrorCode()));
                 break;
             }
 
@@ -6592,6 +6795,11 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             Byte cmd = h->cmd;
             if (cmd <= cmd_none || cmd >= cmd_max) {
                 ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::ProtocolPacketActionInvalid);
+                ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                    "carrier frame rejected path=%s link=%u cmd=%u bytes=%d error=%u",
+                    linklayer->path_id_.c_str(), static_cast<unsigned>(linklayer->id_),
+                    static_cast<unsigned>(cmd), buffer_size,
+                    static_cast<unsigned>(ppp::diagnostics::GetLastErrorCode()));
                 break;
             }
 
@@ -6608,7 +6816,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                         using Counters = vmux_linklayer::PathRuntimeCounters;
                         counters->Add(&Counters::rx_bytes, static_cast<uint64_t>(buffer_size));
                     }
-                    note_inbound_reliability_frame(linklayer, buffer_memory, h, buffer_size, now);
+                    if (ordering_mode_ != ordering_flow_v2) {
+                        note_inbound_reliability_frame(linklayer, buffer_memory, h, buffer_size, now);
+                    }
                     bool delivered = (ordering_mode_ == ordering_flow_v2)
                         ? packet_input_flow(linklayer, h, buffer_size, now, buffer_memory)
                         : packet_input_unorder(linklayer, h, buffer_size, now, buffer_memory);
@@ -6624,6 +6834,11 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                         return true;
                     }
                     else {
+                        ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "mux",
+                            "carrier frame handling failed path=%s link=%u cmd=%u bytes=%d error=%u",
+                            linklayer->path_id_.c_str(), static_cast<unsigned>(linklayer->id_),
+                            static_cast<unsigned>(h->cmd), buffer_size,
+                            static_cast<unsigned>(ppp::diagnostics::GetLastErrorCode()));
                         close_exec();
                         return false;
                     }

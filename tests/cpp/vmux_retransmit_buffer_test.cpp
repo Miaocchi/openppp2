@@ -436,3 +436,23 @@ BOOST_AUTO_TEST_CASE(link_exit_and_flow_clear_keep_reused_id_accounting_exact) {
     rtx.Clear();
     BOOST_TEST(rtx.LinkBytes(5) == 0u);
 }
+
+BOOST_AUTO_TEST_CASE(aged_gap_is_eligible_for_one_cross_carrier_retry) {
+    mux::MuxRetransmitBuffer rtx;
+    const auto missing = mux::MuxRetransmitBuffer::Key(7, 1);
+    BOOST_REQUIRE(rtx.Track(7, 1, make_frame(1), 10, 1000, 1000, 1));
+    BOOST_REQUIRE(rtx.Track(7, 2, make_frame(2), 10, 1001, 1000, 2));
+    BOOST_REQUIRE(rtx.Track(7, 3, make_frame(3), 10, 1002, 1000, 1));
+    std::vector<std::uint64_t> expired;
+    rtx.Ack(7, 2, {{2, 2}}, 1100, 3, 0, expired);
+    BOOST_TEST(expired.empty());
+    rtx.CollectExpired(1599, 500, 3000, 32, expired, 1, true);
+    BOOST_TEST(expired.empty());
+    rtx.CollectExpired(1600, 500, 3000, 32, expired, 1, true);
+    BOOST_REQUIRE_EQUAL(expired.size(), 1u);
+    BOOST_TEST(expired.front() == missing);
+    rtx.MarkRetransmitted(missing, 1600, 2);
+    expired.clear();
+    rtx.CollectExpired(5000, 500, 3000, 32, expired, 2, true);
+    BOOST_TEST(expired.empty());
+}

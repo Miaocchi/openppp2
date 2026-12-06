@@ -274,24 +274,30 @@ JoinResult JoinCoordinator::Confirm(SessionState& session, const JoinRequest& r,
 JoinResult JoinCoordinator::Commit(SessionState& session, const JoinRequest& r,
                                    std::uint64_t conn_gen, TimePoint now,
                                    JoinResponse& response,
-                                   const SessionPathBinding* binding) noexcept {
+                                   const SessionPathBinding* binding,
+                                   const char** failure_reason) noexcept {
     response = JoinResponse{};
+    if (failure_reason) *failure_reason = nullptr;
+    const auto reject = [&](const char* reason, JoinResult result = JoinResult::Rejected) noexcept {
+        if (failure_reason) *failure_reason = reason;
+        return response.result = result;
+    };
     Prune(now);
     auto it = transactions_.find(r.request_id);
-    if (it == transactions_.end()) return response.result = JoinResult::NotFound;
+    if (it == transactions_.end()) return reject("transaction_missing", JoinResult::NotFound);
     Transaction& tx = it->second;
     if (!Valid(r) || r.phase != JoinPhase::Commit || !SameRequest(tx.request, r) ||
         r.server_nonce != tx.server_nonce || r.session_id != session.Snapshot().id ||
         r.client_session_id != session.Snapshot().client_session_id ||
         r.authenticated_identity != session.AuthenticatedIdentity() ||
         !session.Credential().IsSet() || !VerifyJoinProof(session.Credential().Value(), r))
-        return response.result = JoinResult::Rejected;
+        return reject("request_validation");
     if (tx.phase == Phase::Committed) { response = tx.final_response; return response.result; }
-    if (tx.phase != Phase::Confirmed) return response.result = JoinResult::Rejected;
+    if (tx.phase != Phase::Confirmed) return reject("transaction_unconfirmed");
     Secret32 commit_proof{};
     if (!ComputeJoinResponseProof(session.Credential().Value(), r,
         tx.server_committed_operation_sequence, commit_proof))
-        return response.result = JoinResult::Rejected;
+        return reject("response_proof");
     bool committed = false;
     if (r.operation == JoinOperation::Resume) {
         committed = session.CommitResume(r.request_id, r.carrier_id, conn_gen, now, binding);
@@ -301,7 +307,7 @@ JoinResult JoinCoordinator::Commit(SessionState& session, const JoinRequest& r,
     if (!committed) {
         OPENSSL_cleanse(commit_proof.data(), commit_proof.size());
         if (r.operation == JoinOperation::Resume) session.AbortResume(r.request_id, now);
-        return response.result = JoinResult::Rejected;
+        return reject("session_transition");
     }
     tx.phase = Phase::Committed;
     tx.final_response.result = JoinResult::Committed;

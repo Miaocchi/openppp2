@@ -5,6 +5,7 @@
 #include <limits>
 #include <numeric>
 #include <tuple>
+#include <ppp/diagnostics/Telemetry.h>
 
 namespace ppp::app::multipath {
     bool PathManager::Start(
@@ -75,20 +76,37 @@ namespace ppp::app::multipath {
         }
     }
 
+    bool PathManager::BeginAttempt(std::uint64_t now_ms, Attempt& attempt) noexcept {
+        return BeginAttempt(now_ms, attempt, false, false, std::nullopt, 0, std::nullopt);
+    }
+
     bool PathManager::BeginAttempt(std::uint64_t now_ms, Attempt& attempt, bool pool_trial) noexcept {
-        return BeginAttempt(now_ms, attempt, pool_trial, false, std::nullopt);
+        return BeginAttempt(now_ms, attempt, pool_trial, false, std::nullopt, 0, std::nullopt);
     }
 
     bool PathManager::BeginAttempt(std::uint64_t now_ms, Attempt& attempt, bool prefer_unused_path,
         std::optional<std::uint16_t> preferred_path) noexcept {
-        return BeginAttempt(now_ms, attempt, false, prefer_unused_path, preferred_path);
+        return BeginAttempt(now_ms, attempt, false, prefer_unused_path, preferred_path, 0, std::nullopt);
     }
 
     bool PathManager::BeginAttempt(std::uint64_t now_ms, Attempt& attempt, bool pool_trial,
         bool prefer_unused_path, std::optional<std::uint16_t> preferred_path) noexcept {
+        return BeginAttempt(now_ms, attempt, pool_trial, prefer_unused_path, preferred_path, 0, std::nullopt);
+    }
+
+    bool PathManager::BeginAttemptReserved(std::uint64_t now_ms, Attempt& attempt,
+        std::size_t reserved_slots, std::optional<std::uint16_t> previous_path) noexcept {
+        return BeginAttempt(now_ms, attempt, false, false, std::nullopt, reserved_slots, previous_path);
+    }
+
+    bool PathManager::BeginAttempt(std::uint64_t now_ms, Attempt& attempt, bool pool_trial,
+        bool prefer_unused_path, std::optional<std::uint16_t> preferred_path,
+        std::size_t reserved_slots, std::optional<std::uint16_t> previous_path) noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         attempt = Attempt();
-        if (!running_ || active_attempts_ >= static_cast<std::size_t>(configuration_.max_concurrent_connects)) {
+        if (!running_ || active_attempts_ >= static_cast<std::size_t>(configuration_.max_concurrent_connects) ||
+            reserved_slots >= slots_.size() ||
+            active_attempts_ + joined_carriers_ >= slots_.size() - reserved_slots) {
             return false;
         }
 
@@ -117,6 +135,16 @@ namespace ppp::app::multipath {
                     first = i;
                     break;
                 }
+            }
+        }
+        // A failed primary can be eligible again after the reconnect delay.
+        // Start after that path so it cannot starve the other endpoints.
+        if (previous_path) {
+            const auto next = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) {
+                return slot.snapshot.path_index > *previous_path;
+            });
+            if (next != slots_.end()) {
+                first = static_cast<std::size_t>(next - slots_.begin());
             }
         }
 
@@ -384,6 +412,17 @@ namespace ppp::app::multipath {
             slot.control->Pump(1, transitions);
             if (transitions.empty()) return false;
             transition = std::move(transitions.back());
+            if (transition.previous != transition.next || transition.failure != FailureClass::None) {
+                const auto& path = configuration_.paths[slot.snapshot.path_index];
+                ppp::telemetry::Log(
+                    transition.failure == FailureClass::None ? ppp::telemetry::Level::kDebug : ppp::telemetry::Level::kInfo,
+                    "multipath",
+                    "path transition path=%s slot=%u event=%s previous=%s next=%s accepted=%d failure=%s generation=%llu",
+                    path.id.c_str(), static_cast<unsigned>(slot.snapshot.path_index), PathEventName(kind),
+                    PathStateName(transition.previous), PathStateName(transition.next),
+                    transition.accepted ? 1 : 0, FailureClassName(transition.failure),
+                    static_cast<unsigned long long>(generation));
+            }
             return true;
         }
         catch (...) {

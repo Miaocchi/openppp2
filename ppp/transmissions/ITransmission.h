@@ -220,6 +220,14 @@ namespace ppp {
             /** @brief Reports a clean peer close of the carrier receive direction. */
             virtual bool                                                                            IsReceiveClosed() const noexcept { return false; }
             /**
+             * @brief Reports whether multiplexed subchannel data arrived within
+             *        @p max_age milliseconds, so an idle main record stream does
+             *        not by itself prove the session is dead.
+             * @param max_age Freshness window in milliseconds.
+             * @return true when a mux record was received inside the window.
+             */
+            virtual bool                                                                            HasRecentMuxReceive(std::uint64_t max_age) noexcept { (void)max_age; return false; }
+            /**
              * @brief Opts a per-flow carrier into receive half-close: a clean peer FIN
              *        marks IsReceiveClosed() instead of disposing, so the owner can keep
              *        sending (graceful TCP half-close relay).

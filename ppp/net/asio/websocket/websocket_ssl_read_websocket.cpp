@@ -1,6 +1,7 @@
 #include <ppp/net/asio/websocket/websocket_async_sslv_websocket.h>
 #include <ppp/net/asio/websocket/websocket_accept_sslv_websocket.h>
 #include <ppp/diagnostics/Error.h>
+#include <ppp/diagnostics/Telemetry.h>
 #include <ppp/threading/Executors.h>
 
 #include <boost/asio/bind_executor.hpp>
@@ -76,6 +77,11 @@ namespace ppp {
                 if (true == read_ok) {
                     return true;
                 }
+
+                ppp::telemetry::Log(ppp::telemetry::Level::kInfo, "websocket",
+                    "ssl read failed value=%d category=%s message=%s disposed=%d",
+                    read_ec.value(), read_ec.category().name(), read_ec.message().c_str(),
+                    IsDisposed() ? 1 : 0);
 
                 if (boost::asio::error::operation_aborted == read_ec ||
                     boost::asio::error::eof == read_ec ||

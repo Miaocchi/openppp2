@@ -66,6 +66,7 @@ public:
         return true;
     }
 
+    bool Contains(std::uint32_t sequence) const noexcept { return packets_.find(sequence) != packets_.end(); }
     bool empty() const noexcept { return packets_.empty(); }
     std::size_t size() const noexcept { return packets_.size(); }
     std::size_t buffered_bytes() const noexcept { return buffered_bytes_; }

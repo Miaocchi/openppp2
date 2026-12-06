@@ -69,6 +69,7 @@ struct MuxRtxEntry final {
     const char*                   retry_source = nullptr; ///< One outstanding retry request across ACK, PTO and carrier exit.
     std::uint64_t                 retry_delay_ms = 0; ///< Initial carrier RTT for fast loss detection, then the replacement feedback interval.
     std::uint32_t                 fast_rtx_mark = 0;   ///< largest-acked value at the last fast retransmit (dedup).
+    std::uint64_t                 gap_observed_tick = 0; ///< First ACK above the outstanding sequence.
     std::uint16_t                 orig_link_id = 0;  ///< Carrier link the frame was FIRST sent on (for per-link RTT attribution).
     std::uint16_t                 last_link_id = 0;  ///< Carrier link the frame was most recently (re)sent on (for per-link PTO).
     MuxDeliveryStamp delivery_stamp;
@@ -160,6 +161,7 @@ public:
         std::vector<std::uint64_t>* acknowledged_keys = nullptr) {
         std::uint64_t rtt_sample = 0;
         std::vector<std::uint64_t> acked;
+        std::vector<std::uint32_t> acked_sequences;
         if (nullptr != out_link_id) {
             *out_link_id = 0;
         }
@@ -217,12 +219,38 @@ public:
                     ? UINT64_MAX : *cumulative_payload + entry.payload_bytes;
             }
             if (acknowledged_keys) acked.push_back(it->first);
+            acked_sequences.push_back(seq);
             ReleaseLinkBytes(it->second.last_link_id, static_cast<std::size_t>(it->second.length));
             bytes_ -= static_cast<std::size_t>(it->second.length);
             flow->second.bytes -= static_cast<std::size_t>(entry.length);
             flow->second.latest_acked_send = std::max(flow->second.latest_acked_send, entry.first_sent_tick);
             order_.erase(it->second.order);
             it = entries_.erase(it);
+        }
+
+        // An ACK above an outstanding DSN observes that hole for the first time
+        // (the unacknowledged-ACK "gap observed" stamp the stall path ages).
+        // Candidates themselves were collected above, under collect_fast.
+        std::uint32_t newest_acked = largest;
+        if (!acked_sequences.empty()) {
+            newest_acked = *std::min_element(acked_sequences.begin(), acked_sequences.end(),
+                [largest](std::uint32_t a, std::uint32_t b) {
+                    return largest - a < largest - b;
+                });
+        }
+        for (auto& kv : entries_) {
+            if (KeyCid(kv.first) != connection_id) {
+                continue;
+            }
+            MuxRtxEntry& entry = kv.second;
+            if (entry.gap_observed_tick != 0 || acked_sequences.empty()) {
+                continue;
+            }
+            const std::uint32_t seq = static_cast<std::uint32_t>(kv.first & 0xFFFFFFFFu);
+            const std::uint32_t distance = newest_acked - seq;
+            if (distance != 0 && distance < 0x80000000u) {
+                entry.gap_observed_tick = now;
+            }
         }
 
         // Frames retain their DSN on retry. Later ACKs from the original flight
@@ -250,11 +278,39 @@ public:
      * shift-left (so it never overflows to zero), then clamped to @p pto_max.
      * This prevents the 8 retransmissions from firing in a flat 8*PTO burst
      * and instead follows the QUIC/RFC 6298 exponential backoff principle.
+     *
+     * @p link_ptos optionally overrides base_pto with the current carrier's
+     * feedback interval.
      */
     void CollectExpired(std::uint64_t now, std::uint64_t base_pto,
         std::uint64_t pto_max, std::size_t max_count,
         std::vector<std::uint64_t>& expired, std::uint16_t link_id = 0,
         const std::unordered_map<std::uint16_t, std::uint64_t>* link_ptos = nullptr) const {
+        CollectExpiredImpl(now, base_pto, pto_max, max_count, expired, link_id,
+            link_ptos, false);
+    }
+
+    /**
+     * WIP-side variant: @p observed_gaps_only restricts collection to frames
+     * whose hole was first observed by a later ACK at least @p base_pto ago and
+     * that have never been retransmitted — a carrier-wide ACK clock can keep
+     * moving while one flow is stuck behind an older missing DSN.
+     */
+    void CollectExpired(std::uint64_t now, std::uint64_t base_pto,
+        std::uint64_t pto_max, std::size_t max_count,
+        std::vector<std::uint64_t>& expired, std::uint16_t link_id,
+        bool observed_gaps_only,
+        const std::unordered_map<std::uint16_t, std::uint64_t>* link_ptos = nullptr) const {
+        CollectExpiredImpl(now, base_pto, pto_max, max_count, expired, link_id,
+            link_ptos, observed_gaps_only);
+    }
+
+private:
+    void CollectExpiredImpl(std::uint64_t now, std::uint64_t base_pto,
+        std::uint64_t pto_max, std::size_t max_count,
+        std::vector<std::uint64_t>& expired, std::uint16_t link_id,
+        const std::unordered_map<std::uint16_t, std::uint64_t>* link_ptos,
+        bool observed_gaps_only) const {
         for (const auto key : order_) {
             if (expired.size() >= max_count) {
                 break;
@@ -264,6 +320,11 @@ public:
                 continue;
             }
             if (now < entry.last_sent_tick) {
+                continue;
+            }
+            if (observed_gaps_only && (entry.attempts != 0 ||
+                    entry.gap_observed_tick == 0 || now < entry.gap_observed_tick ||
+                    now - entry.gap_observed_tick < base_pto)) {
                 continue;
             }
             // Saturating shift-left: base_pto << shift, clamped to UINT64_MAX.
@@ -280,6 +341,7 @@ public:
         }
     }
 
+public:
     MuxRtxEntry* Find(std::uint64_t key) noexcept {
         auto it = entries_.find(key);
         return it == entries_.end() ? nullptr : &it->second;

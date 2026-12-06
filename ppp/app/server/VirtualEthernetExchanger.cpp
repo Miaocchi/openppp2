@@ -15,6 +15,7 @@
 #include <ppp/app/protocol/VirtualEthernetPathMtu.h>
 #include <ppp/app/protocol/VirtualEthernetTcpMss.h>
 #include <ppp/transmissions/IWebsocketTransmission.h>
+#include <ppp/transmissions/MultipathTransmission.h>
 #include <ppp/auxiliary/StringAuxiliary.h>
 #include <ppp/collections/Dictionary.h>
 #include <ppp/threading/Timer.h>
@@ -434,7 +435,6 @@ namespace ppp {
 
             void VirtualEthernetExchanger::OnMultipathCarrierStopped(
                 const ITransmissionPtr& transmission) noexcept {
-                bool detached = false;
                 {
                     std::lock_guard<std::mutex> lock(carrier_mutex_);
                     if (transmission_ == transmission) {
@@ -448,10 +448,9 @@ namespace ppp {
                         pending_fresh_deadline_ = 0;
                         resume_attempt_.Clear();
                         resume_candidate_.reset();
-                        detached = true;
+                        datagram_manager_->RebindTransmission(NULLPTR);
                     }
                 }
-                if (detached) datagram_manager_->RebindTransmission(NULLPTR);
             }
 
             bool VirtualEthernetExchanger::OnMultipathCarrierStarted(
@@ -1117,7 +1116,13 @@ namespace ppp {
 
             /** @brief Handles logical echo acknowledgment from client. */
             bool VirtualEthernetExchanger::OnEcho(const ITransmissionPtr& transmission, int ack_id, YieldContext& y) noexcept {
-                DoEcho(transmission, ack_id, y);
+                const bool ok = DoEcho(transmission, ack_id, y);
+                if (ack_id == 0 && transmission->GetAuthenticatedCarrierMethod() ==
+                    ppp::transmissions::AuthenticatedCarrierMethod::MultipathNoiseV1) {
+                    ppp::telemetry::Log(ok ? Level::kDebug : Level::kInfo, "server",
+                        "multipath keepalive echo reply completed ok=%u error=%d",
+                        ok ? 1u : 0u, ok ? 0 : static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
+                }
                 return true;
             }
 
@@ -1467,6 +1472,10 @@ namespace ppp {
                             }
                             mux->set_intent_config(intent);
                             mux->set_intent_rules(rules);
+                        }
+                        if (multipath_carrier && configuration) {
+                            mux->set_carrier_resume_policy(true,
+                                static_cast<uint32_t>(configuration->server.multipath.resume_grace_ms));
                         }
 
                         // turbo dynamic pool: the client may grow its carrier pool past
@@ -2250,6 +2259,12 @@ socket->send_to(boost::asio::buffer(packet.get(), packet_length), redirectEP,
                                 current = transmission_ == transmission;
                             }
                             if (current) {
+                                ppp::telemetry::Log(Level::kInfo, "server",
+                                    "main linklayer keepalive failed error=%d",
+                                    static_cast<int>(ppp::diagnostics::GetLastErrorCode()));
+                                if (auto carrier = std::dynamic_pointer_cast<ppp::transmissions::MultipathTransmission>(transmission)) {
+                                    carrier->LogReceiveState("server_linklayer_keepalive");
+                                }
                                 transmission->Dispose();
                             }
                         }
