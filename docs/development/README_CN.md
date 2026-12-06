@@ -1,7 +1,7 @@
 # 开发文档
 > Status: Active
 > Type: Index
-> Last verified: 2026-10-07
+> Last verified: 2026-12-06
 >
 > **用途：**在本仓库中开始可由源码追溯的原生开发。
 > **适用对象：**贡献者和维护者。
@@ -15,11 +15,11 @@
 | 运行合适的测试集合 | [测试](TESTING_CN.md) |
 | 构建或评估可选协程后端 | [corocc 构建指南](COROCC_BACKEND_CN.md) · [验证记录](COROCC_VALIDATION_CN.md) |
 | 审阅带日期的 Boost 审计 | [Boost 兼容性审计](BOOST_187_COMPATIBILITY.md) |
-| 遵循仓库约定 | [代码风格](../governance/CODE_STYLE.md) · [文档规范](../governance/DOCUMENTATION_STYLE.md) |
+| 遵循仓库约定 | [代码风格](../governance/CODE_STYLE_CN.md) · [文档规范](../governance/DOCUMENTATION_STYLE_CN.md) |
 | 构建、预览与发布双语文档站 | [文档站](DOCS_SITE_CN.md) |
-| 查看本地策略实现范围 | [本地改动范围](LOCAL_CHANGE_SCOPE_CN.md) |
+| 浏览测试与验收报告 | [测试报告](../testing/README_CN.md) · [Desktop GUI 验收](../testing/DESKTOP_GUI.md) · [多路径验收](../testing/MULTIPATH_ACCEPTANCE_CN.md) |
 | 查看策略实机验收证据 | [Linux 实机报告](../testing/DNS_ROUTING_POLICY_LINUX_LIVE_CN.md) |
-| 查看策略设计与阶段记录 | [设计文档索引](../design/README.md) |
+| 查看策略设计与阶段记录 | [设计文档索引](../design/README_CN.md) |
 
 ## 原生 `ppp` 构建边界
 
@@ -42,7 +42,7 @@ Windows 上，根 CMake 需要活动的 vcpkg triplet，并从中查找 Boost、
 build_windows.bat Release x64
 ```
 
-其解析器当前接受 `x86` 和 `x64` 目标参数。虽然 usage 文本也提到 `arm64`，在解析器修复前请不要依赖该辅助参数；Windows ARM64 由单独的 CI 处理。辅助脚本会在 `bin` 下写入按配置和架构划分的子目录。
+其解析器接受 `Debug` 或 `Release` 以及 `x86`、`x64`、`arm64` 或 `all` 目标参数（默认 `Release all`），并支持可选的 `xtcp` 参数。`x64` 默认启用 XTCP（需先准备 `third-party\xtcp`），而 `x86` 与 `arm64` 仅包含 native/lwIP。辅助脚本将输出写入 `bin\Debug` 或 `bin\Release`。
 
 Android 和 iOS 有各自的 CMake 项目，输出的是库而不是根原生 `ppp` 可执行程序。应把它们视为平台专用界面，而非根 target 的另一种调用方式。
 
@@ -55,8 +55,8 @@ Android 和 iOS 有各自的 CMake 项目，输出的是库而不是根原生 `p
 
 ## CI 事实
 
-已提交的 workflows 覆盖原生 Linux、Windows 和 macOS 构建，以及独立的 Android 和平台界面。主单元测试 workflow 运行独立 C++ 检查、生命周期 sanitizer、Guardian/Go 检查、Flutter 测试和 iOS 逻辑测试。当前不运行实验性 Desktop Client 的 npm 或 Cargo 检查。
+已提交的 workflows 覆盖原生 Linux、Windows 和 macOS 构建，以及独立的 Android 和平台界面。主单元测试 workflow（`.github/workflows/test.yml`）运行独立 C++ 检查、ThreadSanitizer、生命周期 sanitizer、P2P v2 隔离 ASan/UBSan、Guardian/Go 检查、Desktop Client 前端与 Rust 检查（`desktop-rust` 在 Ubuntu 与 Windows 上执行 `npm ci`、`npm test`、`npm run build` 和 `cargo test --locked`）、Flutter 测试和 iOS 逻辑测试。
 
 ## 当前文档与带日期材料
 
-本索引中的 English/Chinese 页面是当前配对文档。[`BOOST_187_COMPATIBILITY.md`](BOOST_187_COMPATIBILITY.md)有意仅保留中文，并标记为需要重新验证的带日期源码审计；它不是稳定的支持矩阵。
+本索引中的 English/Chinese 页面是当前配对文档。[`BOOST_187_COMPATIBILITY.md`](BOOST_187_COMPATIBILITY.md)有意仅保留中文，并标记为需要重新验证的带日期源码审计；它不是稳定的支持矩阵。[`LOCAL_CHANGE_SCOPE_CN.md`](LOCAL_CHANGE_SCOPE_CN.md)是 2026-10-07 的历史 v2.1.7 准备记录，不代表当前工作区状态。

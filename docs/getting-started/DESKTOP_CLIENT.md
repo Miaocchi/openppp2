@@ -1,7 +1,7 @@
 # Desktop Client
 > **Supported status:** Experimental; source-run evaluation only, with current validation targeting Windows. No supported installer or release package.
 > Type: Guide
-> Last verified: 2026-10-04
+> Last verified: 2026-12-06
 >
 > **Purpose:** Run and evaluate the repository's Tauri/Svelte client manager against a local `ppp` executable.
 > **Audience:** Desktop developers and evaluators who have a compatible local `ppp` executable.
@@ -72,7 +72,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - Disconnect sends Ctrl+C to the kernel and waits up to 5 seconds for route and DNS rollback before forcing it to stop.
 - Connecting affects a native client process. Follow the [User Manual](USER_MANUAL.md) and platform/operations documentation before using a non-proxy network mode on a real host.
 
-The repository's primary unit-test workflow does not currently run the Desktop Client's `npm test` or Cargo test commands. Run the relevant local checks when changing this surface.
+The primary unit-test workflow (`.github/workflows/test.yml`) runs the `desktop-rust` job on Ubuntu (`ubuntu-24.04`) and Windows (`windows-2022`) with `npm ci`, `npm test`, `npm run build`, and `cargo test --locked --manifest-path src-tauri/Cargo.toml`. Live desktop GUI, external-kernel, and real-network acceptance checks still require local validation; run the relevant local checks when changing this surface.
 
 ## Related material
 

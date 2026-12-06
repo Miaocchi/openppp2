@@ -35,6 +35,31 @@ class DocumentationChecksTests(unittest.TestCase):
         )
         self.assert_violation(root, "broken relative link")
 
+    def test_newline_split_link_is_rejected(self) -> None:
+        root = self.fixture(
+            {
+                "docs/README.md": "See [target]\n(TARGET.md) for details.\n",
+                "docs/TARGET.md": "# Target\n",
+            }
+        )
+        self.assert_violation(root, "newline-split Markdown link")
+
+    def test_newline_split_link_ignored_in_code_blocks_and_inline_code(self) -> None:
+        root = self.fixture(
+            {
+                "docs/README.md": (
+                    "```markdown\n"
+                    "[fenced]\n"
+                    "(FENCED.md)\n"
+                    "```\n"
+                    "Inline `[inline]\n"
+                    "(INLINE.md)` and `[label]`\n"
+                    "(AFTER.md)\n"
+                ),
+            }
+        )
+        self.assertEqual([], check_docs.check_repository(root))
+
     def test_document_map_requires_both_language_files(self) -> None:
         root = self.fixture(
             {
@@ -53,6 +78,33 @@ class DocumentationChecksTests(unittest.TestCase):
                 "docs/governance/METADATA_GRANDFATHERED.txt": (
                     "docs/design/OLD.md\n"
                 ),
+            }
+        )
+        self.assertEqual([], check_docs.check_repository(root))
+
+    def test_entrypoint_broken_and_split_links_are_rejected(self) -> None:
+        for relative, content, expected in (
+            ("README.md", "[missing](MISSING.md)\n", "broken relative link"),
+            (
+                "benchmarks/vmux/README.md",
+                "See [target]\n(TARGET.md)\n",
+                "newline-split Markdown link",
+            ),
+        ):
+            root = self.fixture(
+                {
+                    relative: content,
+                    "benchmarks/vmux/TARGET.md": "# Target\n",
+                }
+            )
+            self.assert_violation(root, expected)
+
+    def test_entrypoint_valid_links_pass(self) -> None:
+        root = self.fixture(
+            {
+                "README.md": "[Contributing](CONTRIBUTING.md)\n",
+                "CONTRIBUTING.md": "[Home](README.md)\n",
+                "go/guardian/ARCHITECTURE.md": "[Root](../../README.md)\n",
             }
         )
         self.assertEqual([], check_docs.check_repository(root))

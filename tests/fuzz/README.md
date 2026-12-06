@@ -1,6 +1,6 @@
 # VMUX fuzz targets
 
-[中文交接](HANDOFF_CN.md)
+[中文交接](HANDOFF_CN.md) (historical PR handoff note)
 
 These targets exercise untrusted VMUX reliability and flow-control bytes without
 starting a PPP process or changing host network state. They are optional and are

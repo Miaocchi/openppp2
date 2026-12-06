@@ -34,4 +34,3 @@ These are historical design records. They explain why work was proposed or imple
 - [system()/popen() command governance](SYSTEM_CALL_GOVERNANCE_DESIGN_CN.md)
 
 Archived status text can be stale even when its implementation landed. Follow links from current pages for supported configuration, release gates, and operational instructions.
-***

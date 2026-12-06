@@ -1,12 +1,12 @@
 # 项目接口全景图
 > Status: Active
 > Type: Reference
-> Last verified: local workspace, 2026-10-07
+> Last verified: local workspace, 2026-12-06
 
 > **用途：**盘点 OPENPPP2 全部可发现的调用面和序列化边界，区分受支持契约、实验接口、内部实现和已知缺口。
 > **适用对象：**用户、运维人员、客户端作者、集成人员和维护者。
 > **当前状态：**当前有效。本页是发现入口，不等同于 ABI 兼容承诺。
-> **最后核对依据：**本地工作区源码，2026-10-07。policy v2 计划纳入 v2.1.7，v2.1.6 不含；尚未确认 v2.1.7 已成功发布。
+> **最后核对依据：**本地工作区源码，2026-12-06。Policy v2 已随 v2.1.7 发布；当前主线还包含 v2.1.10.2/v2.1.10.3 之后的实验性多路径（`client.multipath`、`server.multipath`）和 `transport-auth` 边界（默认关闭）。
 > **上一层索引：**[参考手册](README_CN.md) · **English：**[Project Interface Map](PROJECT_INTERFACE_MAP.md)
 
 ## 如何阅读本页
@@ -27,15 +27,16 @@ C++ 类中的 `public` 只表示仓库代码可以访问，并不等于稳定的
 
 | 领域 | 提供方 | 主要调用方 | 输入 / 输出 | 稳定性 | 详细文档 |
 |---|---|---|---|---|---|
-| `ppp` 进程和 CLI | C++ 可执行文件 | 用户、服务管理器、脚本 | 参数和文件 / 退出状态、日志、TUI | **稳定**，但有缺口；策略命令计划纳入 v2.1.7，尚未确认成功发布 | [CLI 参考](CLI_REFERENCE_CN.md) |
-| `appsettings.json` | C++ 配置加载器 | 用户和平台客户端 | JSON / 归一化运行策略 | 事实上的**稳定**；`client.policy` v2 计划纳入 v2.1.7，尚未确认成功发布 | [配置模型](CONFIGURATION_CN.md) |
+| `ppp` 进程和 CLI | C++ 可执行文件 | 用户、服务管理器、脚本 | 参数和文件 / 退出状态、日志、TUI | **稳定**，但有缺口；策略命令已于 v2.1.7 发布 | [CLI 参考](CLI_REFERENCE_CN.md) |
+| `appsettings.json` | C++ 配置加载器 | 用户和平台客户端 | JSON / 归一化运行策略 | 事实上的**稳定**；`client.policy` v2 已于 v2.1.7 发布；`multipath` 与 `transport-auth` 为**实验** | [配置模型](CONFIGURATION_CN.md) |
 | 连接 URI | C++ 客户端 | 用户、配置档和订阅生成器 | `ppp://` / `tcp://`、`ws://`、`wss://` | **稳定** | [配置模型](CONFIGURATION_CN.md) |
 | 隧道线上协议 | C++ 客户端/服务端 | OPENPPP2 对端 | 加密帧、握手、操作码、INFO JSON | 事实上的**稳定** | [包格式](PACKET_FORMATS_CN.md)、[链路层](LINKLAYER_PROTOCOL_CN.md) |
 | Runtime Snapshot JSON v1 | C++ 运行时 | TUI、Android、iOS | 版本化 JSON 快照 | **稳定** | [UI Runtime 契约](UI_RUNTIME_CONTRACT_CN.md) |
 | Go 管理器后台 API | `go/ppp` | 内嵌 `/admin/`、运维人员 | HTTP JSON 和订阅 JSON | `/api/v1` **稳定**；旧路由为内部兼容面 | [管理后端](../guides/MANAGEMENT_BACKEND_CN.md) |
 | C++–Go 控制链路 | C++ 服务端和 `go/ppp` | 仓库内部服务组件 | WebSocket 上的长度前缀 JSON | **内部** | [管理后端](../guides/MANAGEMENT_BACKEND_CN.md) |
 | Guardian API | `go/guardian` | Guardian WebUI 和运维人员 | HTTP JSON、SSE | **实验** | `go/guardian/api/router.go` |
-| Android Flutter 桥 | Flutter/Kotlin/JNI | 内置 Android App | Method/EventChannel、Intent、JNI、私有文件 | **内部** | `android/lib/vpn_service.dart`、`android/libopenppp2.cpp` |
+| Desktop 客户端 | `desktop/client`（Tauri 2 + Svelte） | 桌面评估者 | 配置档/偏好 / 生成 `appsettings.json`、`--stats-json`、子进程 `ppp` | **实验**（无安装包或发行包） | [桌面客户端](../getting-started/DESKTOP_CLIENT_CN.md) |
+| Android Flutter 桥 | Flutter/Kotlin/JNI | 内置 Android App | MethodChannel、Intent、JNI、文件持久化状态 | **内部** | `android/lib/vpn_service.dart`、`android/libopenppp2.cpp` |
 | iOS Packet Tunnel 桥 | Swift/C ABI | 内置 iOS App 和扩展 | Provider 消息、C 回调、App Group 文件 | **内部** | `ios/OpenPPP2PacketTunnelBridge.h` |
 | TUI 命令 | `ConsoleUI` | 交互式运维人员 | 行命令 / 终端渲染状态 | **实验** | `ppp/app/ConsoleUI.cpp` |
 | 平台适配器 | Windows、Linux、Darwin、移动端代码 | C++ 运行时 | TAP/TUN、路由、DNS、socket protect | **内部** | 平台目录和[平台指南](../guides/PLATFORMS_CN.md) |
@@ -47,7 +48,8 @@ C++ 类中的 `public` 只表示仓库代码可以访问，并不等于稳定的
 | `ppp` 可执行文件 | `--mode=server`（默认）、`client` 或 `proxy`；加载配置并启动 `PppApplication` | 完整隧道通常需要 root/Administrator；proxy-only 仍保留 native client route/DNS policy，桌面不安装宿主路由或接管系统 DNS | **稳定** | `main.cpp`、`ppp/app/ApplicationConfig.cpp`、`PppApplication.*` | 没有正式退出码表 |
 | Go 管理器 | MySQL/Redis 托管模式，或无参数独立订阅管理器 | 长期运行 HTTP/WebSocket 服务；独立模式持久化状态 | **稳定** | `go/main.go`、`go/ppp/Configuration.go`、`ManagedServer.go` | 停机和数据迁移契约未集中定义 |
 | Guardian | 管理二进制、配置档、实例、日志和系统服务 | 可能需要主机管理权限 | **实验** | `go/guardian/main.go`、`api/router.go` | 主机路径访问和多数 handler 缺少直接 API 测试 |
-| Android `VpnService` | 内置 Flutter UI 在 `:vpn` 进程启动/停止 native 隧道 | 需要用户批准 VPN 和前台服务；Service 不导出 | **内部** | `PppVpnService.kt` | 存在跨进程事件缺陷，见缺口 |
+| Desktop 客户端壳 | Tauri/Svelte 壳启动本地 `ppp`（`--mode=proxy\|client`、`--config`、`--stats-json`）并运行离线 `ppp policy` 检查 | 虚拟网卡模式需要管理员权限；已关闭打包 | **实验** | `desktop/client/src-tauri/src/`、`desktop/client/src/` | 无受支持安装包或发行包；实机 GUI/网络验证仍需人工执行 |
+| Android `VpnService` | 内置 Flutter UI 在 `:vpn` 进程启动/停止 native 隧道 | 需要用户批准 VPN 和前台服务；Service 不导出 | **内部** | `PppVpnService.kt` | release 版通过文件轮询跨进程传递；debug 构建剥离 `android:process`（见缺口） |
 | iOS Packet Tunnel 扩展 | App 保存 `NETunnelProviderManager` 配置并启动扩展 | 需要 Network Extension entitlement 和用户授权 | **内部** | `VPNController.swift`、`PacketTunnelProvider.swift` | Actions 未真实构建扩展和原生库集成 |
 
 ## 2. 命令行接口
@@ -56,9 +58,9 @@ C++ 类中的 `public` 只表示仓库代码可以访问，并不等于稳定的
 
 | 分组 | 接受的开关 | 稳定性 / 说明 |
 |---|---|---|
-| 角色与配置 | `--mode`、`--config`、`--proxy-http-port`、`--proxy-socks-port` | **稳定** |
+| 角色与配置 | `--mode`、`--config`、`--proxy-http-port`、`--proxy-socks-port`、`--proxy-subnet`、`--stats-json` | **稳定** |
 | 运行策略 | `--rt`、`--dns`、`--tun-flash`、`--auto-restart`、`--link-restart`、`--block-quic`、`--firewall-rules`、`--lwip`、`--vbgp` | **稳定** |
-| 策略工具（工作区实现） | `ppp policy check`、`explain`、`init`、`export`、`status`、`update`、`migrate` | 计划纳入 v2.1.7，v2.1.6 不含；尚未确认 v2.1.7 已成功发布 |
+| 策略工具 | `ppp policy check`、`explain`、`init`、`export`、`status`、`update`、`migrate` | **稳定**（自 v2.1.7 起内置） |
 | 网卡与地址 | `--nic`、`--ngw`、`--tun`、`--tun-ip`、`--tun-ipv6`、`--tun-gw`、`--tun-mask` | **稳定** |
 | 隧道行为 | `--tun-vnet`、`--tun-host`、`--tun-static`、`--tun-promisc`、`--tun-ssmt`、`--tun-route`、`--tun-protect`、`--tun-lease-time-in-seconds` | **稳定** |
 | MUX | `--tun-mux`、`--tun-mux-acceleration`、`--mux-mode`、`--mux-mode-turbo` | `compat`、`flow`、`balance` 事实**稳定**；`stripe` 为**实验** |
@@ -67,7 +69,7 @@ C++ 类中的 `public` 只表示仓库代码可以访问，并不等于稳定的
 | 工具 | `--help`、`--pull-iplist` | **稳定** |
 | Windows 辅助操作 | 驱动、路由、DNS、代理和网络重置命令，包括解析器接受的 `--set-http-proxy` | **稳定**，仅 Windows，通常执行后退出 |
 
-**缺口：**帮助横幅不是完整的解析器契约。解析器接受 `--set-http-proxy`，但帮助和详细 CLI 参考都没有登记；`--mux-mode-turbo` 等参数也曾与帮助漂移。在建立机器可读的选项注册表之前，自动化必须核对解析源码。
+**缺口：**帮助横幅（`ppp/app/ApplicationHelp.cpp`）不是完整的解析器契约。`--set-http-proxy` 和 `--mux-mode-turbo` 已被解析器（`ApplicationConfig.cpp`）接受并记录在 [CLI 参考](CLI_REFERENCE_CN.md)中，但在 `--help` 横幅中被省略。在建立机器可读的选项注册表之前，自动化必须核对解析源码。
 
 ## 3. JSON 配置
 
@@ -77,39 +79,33 @@ C++ 类中的 `public` 只表示仓库代码可以访问，并不等于稳定的
 |---|---|---|---|---|
 | `concurrent`、`vmem` | 执行并发和内存策略 | 核心运行时 | **稳定** | `ppp/configurations/AppConfiguration.*` |
 | `key` | 密码、传输、掩码、shuffle、delta 和密钥材料 | 两端 | **稳定**，安全敏感 | 同上 |
+| `transport-auth` | PSK 传输认证的密钥环元数据、secret 文件路径与握手超时 | 传输握手 | **实验**（默认关闭） | 同上 |
 | `tcp`、`udp`、`websocket`、`cdn` | 载体监听、连接策略、TLS/WS 和端口模式 | 传输层 | **稳定** | 同上 |
-| `mux` | 多路复用模式与限制 | 传输/运行时 | `compat`/`flow`/`balance` 事实**稳定**；`stripe` 和实时控制为**实验** |
-| `server` | 地址池、映射、后端、策略、IPv6、计费身份 | 服务端运行时 | **稳定** | 同上 |
-| `client` | 服务端 URI、重连、带宽、代理、legacy `client.routing` 和计划纳入 v2.1.7 的工作区 `client.policy` v2；运行模式由顶层 `--mode` 和 `client.proxy-only` 决定 | 客户端运行时 | legacy 字段事实上的**稳定**；v2 发布尚未确认 | 同上 |
+| `mux` | 多路复用模式与限制 | 传输/运行时 | `compat`/`flow`/`balance` 事实**稳定**；`stripe` 和实时控制为**实验** | 同上 |
+| `server` | 地址池、映射、后端、策略、IPv6、计费身份、`server.multipath`、`server.transport-auth` | 服务端运行时 | 核心字段**稳定**；`multipath` 与 `transport-auth` 为**实验** | 同上 |
+| `client` | 服务端 URI、重连、带宽、代理、legacy `client.routing`、`client.policy` v2、`client.multipath`、`client.transport-auth`；运行模式由顶层 `--mode` 和 `client.proxy-only` 决定 | 客户端运行时 | legacy 字段事实上的**稳定**；`client.policy` v2 **稳定**；`multipath` 与 `transport-auth` 为**实验** | 同上 |
 | `ip`、`virr`、`vbgp` | 地址、路由/规则和路由传播输入 | 网络切换器 | 事实上的**稳定** | 同上 |
 | `dns` | resolver、拦截、fallback、cache 和 policy | 客户端/服务端 DNS 运行时 | 事实上的**稳定** | 同上 |
 | `telemetry` | exporter、signal、sampling 和 resource attributes | 诊断/平台桥 | **实验** | 同上 |
 | `p2p` | 直连发现、信令、传输和 fallback | 客户端/服务端 P2P 运行时 | **实验** | 同上 |
 | `geo-rules` | 地理路由/规则来源与行为 | 路由/DNS policy | **实验** | 同上 |
 
-`client.routing` 仍是受支持的 legacy client IP/DNS policy 来源。本地工作区实现计划纳入
-v2.1.7（v2.1.6 不含，尚未确认成功发布）；其中 `client.policy` v2 是独立的版本化来源，与 legacy
-policy 字段冲突，不会合并。运行模式仍由顶层
-`--mode` 和 `client.proxy-only` 决定。`proxy-only` 抑制桌面宿主路由和系统 DNS 接管；移动端
-bridge 只保留最小 interface/subnet 路由，不发布默认路由、系统 DNS 或本地 HTTP proxy。字段和
-命令契约见[配置模型](CONFIGURATION_CN.md)与[CLI 参考](CLI_REFERENCE_CN.md)。
+`client.routing` 仍是受支持的 legacy client IP/DNS policy 来源。自 v2.1.7 起引入的 `client.policy` v2 是独立的版本化来源，与 legacy policy 字段冲突，不会合并。`client.multipath`、`server.multipath` 与 `transport-auth` 为**实验**接口，默认关闭。运行模式仍由顶层 `--mode` 和 `client.proxy-only` 决定。`proxy-only` 抑制桌面宿主路由和系统 DNS 接管；移动端 bridge 只保留最小 interface/subnet 路由，不发布默认路由、系统 DNS 或本地 HTTP proxy。字段和命令契约见[配置模型](CONFIGURATION_CN.md)与[CLI 参考](CLI_REFERENCE_CN.md)。
 
-### Policy v2 内部组件（工作区实现，计划纳入 v2.1.7）
+### Policy v2 内部组件
 
-以下路径描述本地源码边界，不是 SDK 接口；尚未确认这些内容已成功纳入 v2.1.7 发行版。
+以下路径描述内部源码边界，不是外部 SDK 接口。
 
 | 边界 | 职责 | 分类 |
 |---|---|---|
-| `ppp/app/ApplicationPolicyCommand.cpp` | 分发七个 `ppp policy` 命令，输出文本/JSON 报告和退出状态。 | 内部 CLI 实现；计划纳入 v2.1.7 |
-| `ppp/app/client/policy/PolicySourceLoader.cpp`、`PolicyCompiler.cpp`、`PolicyEvaluator.h` | 加载 v2 来源、校验/编译规则并计算路由/DNS 决策。 | 内部策略引擎；计划纳入 v2.1.7 |
-| `ppp/app/client/policy/PolicyRuntime.cpp` | 发布不可变策略快照并协调运行时决策。 | 内部运行时边界；计划纳入 v2.1.7 |
-| `ppp/app/client/dns/PolicyResolverService.cpp` | 通过配置的上游传输和缓存/合并服务执行策略选定的 DNS 解析。 | 内部 DNS 边界；计划纳入 v2.1.7 |
-| `ppp/app/client/policy/DurablePolicyBundle.cpp`、`PolicyUpdateService.cpp` | 保存已验证的 current/previous bundle，并获取、校验后准备或发布更新。 | 内部持久化/更新边界；计划纳入 v2.1.7 |
-| `ppp/app/client/policy/LegacyPolicyAdapter.cpp`、`LegacyPolicyMigration.cpp` | v2 缺席时适配 legacy 输入，并写出供人工复核的迁移草案。 | 内部兼容边界；计划纳入 v2.1.7 |
+| `ppp/app/ApplicationPolicyCommand.cpp` | 分发七个 `ppp policy` 命令，输出文本/JSON 报告和退出状态。 | 内部 CLI 实现 |
+| `ppp/app/client/policy/PolicySourceLoader.cpp`、`PolicyCompiler.cpp`、`PolicyEvaluator.h` | 加载 v2 来源、校验/编译规则并计算路由/DNS 决策。 | 内部策略引擎 |
+| `ppp/app/client/policy/PolicyRuntime.cpp` | 发布不可变策略快照并协调运行时决策。 | 内部运行时边界 |
+| `ppp/app/client/dns/PolicyResolverService.cpp` | 通过配置的上游传输和缓存/合并服务执行策略选定的 DNS 解析。 | 内部 DNS 边界 |
+| `ppp/app/client/policy/DurablePolicyBundle.cpp`、`PolicyUpdateService.cpp` | 保存已验证的 current/previous bundle，并获取、校验后准备或发布更新。 | 内部持久化/更新边界 |
+| `ppp/app/client/policy/LegacyPolicyAdapter.cpp`、`LegacyPolicyMigration.cpp` | v2 缺席时适配 legacy 输入，并写出供人工复核的迁移草案。 | 内部兼容边界 |
 
-目前只有 Linux HTTP/UDP/DNS 上游、更新和 Fake-IP 行为具备
-[实机报告](../testing/DNS_ROUTING_POLICY_LINUX_LIVE_CN.md)所列证据。HTTPS 和部分 proxy TCP 路径
-仍未验证；Windows/macOS/Android/iOS 未构建或运行。尚未确认 v2.1.7 已成功发布。
+Linux 实机策略验证覆盖 HTTP/UDP/DNS 上游、更新和 Fake-IP 行为，见[实机报告](../testing/DNS_ROUTING_POLICY_LINUX_LIVE_CN.md)；HTTPS、部分 proxy TCP 路径与非 Linux 平台完整设备验收仍受该报告所述限制约束。
 
 完整字段和模板见 [配置模型](CONFIGURATION_CN.md)。平台配置档存储会包装这份 JSON，但不会取代其契约。
 
@@ -305,7 +301,7 @@ TUI 依赖 TTY，并受 `PPP_NO_TUI` 控制。命令在 ConsoleUI 生命周期�
 | Windows | Wintun/TAP、路由/DNS/代理辅助、服务/进程辅助 | 网卡和网络修改需要 Administrator | `windows/`、`TapWindows.*` | 辅助命令退出/错误行为缺少统一表 |
 | Linux | TUN、route/rule/DNS、可选 io_uring/SYSNAT | root/CAP_NET_ADMIN | `linux/`、`TapLinux.*` | 发行版相关命令/回滚需要集成覆盖 |
 | macOS | utun、route/DNS | 桌面隧道需要 root | `darwin/`、`TapDarwin.*` | macOS 构建不等于 iOS 扩展验证 |
-| Android | `VpnService`、protected socket、JNI callback；proxy-only 只保留最小 interface/subnet 路由，同时 native client policy 仍生效 | 用户批准 VPN；Service 持有 TUN fd | `android/` | 跨进程 Runtime Snapshot 缺陷和设备测试不足 |
+| Android | `VpnService`、protected socket、JNI callback；proxy-only 只保留最小 interface/subnet 路由，同时 native client policy 仍生效 | 用户批准 VPN；Service 持有 TUN fd | `android/` | debug 构建将 `:vpn` 合并进主进程；真机测试覆盖不足 |
 | iOS | Packet Tunnel、C callback 桥、App Group；proxy-only 只保留最小 interface/subnet 路由，同时 native client policy 仍生效 | entitlement 和 provider 持有包流 | `ios/` | CI 未端到端构建 native library 和 provider IPC |
 
 ## 15. 错误、诊断、Telemetry 与持久化
@@ -329,7 +325,7 @@ TUI 依赖 TTY，并受 `PPP_NO_TUI` 控制。命令在 ConsoleUI 生命周期�
 | 入口 | 输出 / 用途 | 稳定性 | 覆盖缺口 |
 |---|---|---|---|
 | 根 CMake 和 `bash build-openppp2-by-builds.sh [第三方依赖目录]` | 用根 CMake 构建七个非基线 Linux amd64 变体，输出 `bin/openppp2-linux-amd64-*.zip`。先运行 `bash tools/prepare_xtcp.sh`；本地 `-simd` 包保留 AVX2 指令集。 | **稳定开发接口** | 根构建与 unit-test CMake 分离 |
-| `build_windows.bat` | Windows x86/x64 Ninja 构建 | **稳定开发接口** | 环境/toolchain 发现依赖机器 |
+| `build_windows.bat` | Windows `x86`/`x64`/`arm64`/`all` Ninja 构建（支持可选 `xtcp`） | **稳定开发接口** | 环境/toolchain 发现依赖机器 |
 | `android/CMakeLists.txt`、构建脚本 | 四个 Android `libopenppp2.so` ABI | **内部构建接口** | 硬编码第三方默认路径；无 JNI export 检查 |
 | `ios/CMakeLists.txt` | `libopenppp2_ios.a` | **实验构建接口** | 当前 Actions 不构建 |
 | `go test ./...`、`go build ./...` | Go 管理器和 Guardian 检查 | **稳定开发接口** | Guardian handler 覆盖稀疏 |

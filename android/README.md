@@ -6,10 +6,10 @@
 
 **Type:** Platform-specific Flutter, Android VPN, and JNI client surface
 
-**Last verified:** 2026-07-22
+**Last verified:** 2026-12-06
 
 This directory is the Android client that is shipped with this OpenPPP2 tree. It is a Flutter application backed by an Android `VpnService` and the bundled native `libopenppp2.so`; it is not a standalone SDK or a replacement for the native command-line runtime.
->
+
 > **Audience:** Flutter/Android developers, JNI/native maintainers, and evaluators testing the client on a disposable device.
 > **Supported status:** Experimental platform surface; the checked-in native artifact is arm64-v8a only, and no universal device or release support is claimed.
 > **Build/runtime boundary:** This directory builds the Flutter app, Android `VpnService`, and JNI bridge around `libopenppp2.so`; a successful build does not establish a working VPN session or replace the native command-line runtime.
@@ -60,7 +60,7 @@ Use a disposable development device and a non-production configuration. Do not p
 
 ### Rebuild the native library (maintainers)
 
-`CMakeLists.txt` builds `libopenppp2.so` from the shared C/C++ runtime and writes it under `bin/android/<ABI>/`. `build.sh` selects `x86`, `x64`, `arm`, `arm64`, or `all`; it requires an Android NDK plus matching prebuilt Boost and OpenSSL libraries.
+`CMakeLists.txt` builds `libopenppp2.so` from the shared C/C++ runtime and writes it under `bin/android/<ABI>/`. `build.sh` selects `x86`, `x64`, `arm`, `arm64`, or `all`; it requires an Android NDK plus matching prebuilt Boost and OpenSSL libraries. By default, `build.sh` sets `PPP_ENABLE_XTCP=ON` and runs `../tools/prepare_xtcp.sh` before configuring CMake (pass `PPP_ENABLE_XTCP=OFF` for a compatibility override), whereas invoking `android/CMakeLists.txt` directly defaults `ENABLE_XTCP` to `OFF` unless `-DENABLE_XTCP=ON` is passed with `third-party/xtcp` already prepared. `android/CMakeLists.txt` also supports the optional `ENABLE_COROCC` backend option (default `OFF`).
 
 A path-independent template for an arm64 build is:
 

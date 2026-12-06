@@ -38,4 +38,3 @@ These dated plans and roadmaps are historical snapshots, not commitments or curr
 - [Android dependency layering upgrade](android-dependency-upgrade-plan-cn.md)
 
 The implementation state in a plan may be superseded by source-backed pages. Do not infer a release, support guarantee, or pending task from an archived plan alone.
-***

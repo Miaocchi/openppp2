@@ -31,6 +31,14 @@ receives the scenario name and must enable `mux.reliability.enabled` (all
 `reliability-*` and `fec-*` runs) and `mux.fec.enabled` (`fec-*` runs only)
 when configuring the tunnel.
 
+> **Parser/schema status:** `parse_results.py` and `result.schema.json`
+> currently validate only the 10 baseline scenarios (`off-one-flow` through
+> `turbo-churn`) and the `none` / `carrier-delay` / `carrier-loss` netem
+> profiles. Running `--execute` on the 4 extended loss/FEC scenarios
+> (`reliability-loss-0.5`, `reliability-loss-2`, `reliability-loss-5`,
+> `fec-loss-2`) will fail strict schema validation at the end of `run.sh` until
+> the parser and schema are expanded.
+
 ## Safe local validation
 
 The default is a dry-run. It validates the scenario and duration, prints the
@@ -131,6 +139,9 @@ carrier-loss-0.5: loss random 0.5% 0% rate 100mbit seed 51503
 carrier-loss-5: loss random 5% 0% rate 100mbit seed 90512
 ```
 
+(Note: `parse_results.py` and `result.schema.json` currently allow only
+`none`, `carrier-delay`, and `carrier-loss` in `config.netem_profile`.)
+
 Both `run.sh` and `netem.sh run` install cleanup traps so their qdisc is
 removed on success, failure, interruption, or termination. Never run real
 fault injection against an interface whose ownership is unclear.
@@ -146,7 +157,9 @@ effective, and fallback runtime state. `parse_results.py` validates every input
 before printing per-scenario min/mean/max summaries. Invalid JSON, missing or
 wrong-typed fields, and iperf error objects return non-zero.
 
-Old diagnostic schema-v1 results without endpoint attestation remain readable.
+Both legacy unattested schema-v1 results (without `endpoints`, `reorder_limits`,
+and `metrics.reorder_entries`) and current attested schema-v1 results remain
+readable (`schema_version: 1` is still used by attested results).
 Rollout evidence must include physical Linux-client and Android/iOS-client
 `off-one-flow` + `flow-one-flow` pairs captured with matching environments and
 durations. The rollout gate enforces the 95% throughput and 110% p99 thresholds,

@@ -20,4 +20,3 @@ These reports record historical review scope, findings, and governance decisions
 - [P2 governance decisions](p2-governance-decisions-cn.md)
 
 Use the current page linked by each finding before treating a historical recommendation as applicable.
-***

@@ -1,7 +1,7 @@
 # OpenPPP2 Windows desktop client
 
 Experimental Windows client built with Svelte, Tauri 2 and Rust. Supply a compatible external `ppp.exe`; bundling is disabled. This project does not install a service or manage servers.
->
+
 > **Audience:** Windows desktop developers and evaluators working with a compatible local `ppp.exe`.
 > **Supported status:** Experimental, source-run client only; no supported installer or release package is provided.
 > **Build/runtime boundary:** The Tauri/Svelte UI launches an external `ppp.exe`; bundling is disabled, and this client neither installs a service nor manages servers.
@@ -34,9 +34,9 @@ The desktop script uses the development URL; it is a local evaluation path, not 
 - Saved routing and DNS changes apply on the next connection. During an active session, the connection page keeps the pending-change reminder even after leaving the editor; reconnect explicitly to apply it. Unknown node configuration fields are preserved.
 - Logs: pause to inspect a snapshot, filter by severity/session and search, then copy or export the filtered, redacted entries. Resume to see current events.
 - Paths (when available): saved paths and reported metrics are separate. A configured path does not establish that the kernel has observed or used it.
-- Settings: General (autostart, tray, proxy recovery, theme, language), Kernel (executable and version, elevation), Network (loopback HTTP/SOCKS listeners, P2P, adapter launch options) and Advanced (launch options, legacy routing lists used only without a policy, overrides JSON, preview and diagnostics).
+- Settings: General (autostart, tray, proxy recovery, theme, language), Kernel (executable and version, elevation), Network (loopback HTTP/SOCKS listeners, P2P, adapter launch options, and experimental multipath configuration including `url` endpoint shorthand in `multipathConfig.js` / Config view alongside explicit transport/host/port fields) and Advanced (launch options, legacy routing lists used only without a policy, overrides JSON, preview and diagnostics).
 
-The executable can also be selected in Settings. Without a configured path, the client looks beside its own executable, not on `PATH`. Current Windows builds permit proxy mode without elevation. Older binaries with a `requireAdministrator` manifest must be rebuilt. Choose administrator restart explicitly for virtual-adapter mode; Windows handles the UAC prompt.
+The executable can also be selected in Settings. Without a configured path, the client looks beside its own executable, not on `PATH`. MSBuild builds via `ppp.vcxproj` set `AsInvoker` and permit proxy mode without elevation, whereas root `CMakeLists.txt` builds (including `build_windows.bat`) still embed `requireAdministrator` in the executable manifest. Choose an `AsInvoker` build when running proxy mode without elevation, and choose administrator restart explicitly for virtual-adapter mode; Windows handles the UAC prompt.
 
 ## Process and host state
 

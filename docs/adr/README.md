@@ -20,4 +20,3 @@ ADRs record durable choices, alternatives, compatibility constraints, and conseq
 - [ADR 0003: Opt-in corocc L0 backend](0003-corocc-coroutine-backend.md) · [中文](0003-corocc-coroutine-backend_CN.md) — Experimental
 
 The status in each ADR controls how strongly it should be relied on. Accepted decisions constrain future changes; experimental decisions remain explicitly opt-in until replaced or accepted.
-***

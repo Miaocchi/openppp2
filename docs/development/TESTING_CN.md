@@ -1,13 +1,8 @@
 # 测试
 
-可选协程后端需要分别运行默认/corocc 套件，以及独立 corocc ASan、TSan 构建。
-命令与覆盖范围见 [corocc 测试说明](COROCC_BACKEND_CN.md)，
-实测见[验证记录](COROCC_VALIDATION_CN.md)。WSL 下 sanitizer 脚本使用
-`setarch $(uname -m) -R`。保护页 death test 仅在可选 guard 构建的子进程运行。
-
 > Status: Active
 > Type: Development guide
-> Last verified: 2026-07-24
+> Last verified: 2026-12-06
 >
 > **用途：**选择并运行真正覆盖所改界面的测试入口。
 > **适用对象：**贡献者和 CI 维护者。
@@ -66,8 +61,7 @@ sandbox 可能要求开放 socket 的执行权限。禁止为该套件启动 PPP
 使用真实 Exchanger。上述证据不代表 Android 真机、
 真实 NAT 或 Linux SO_MARK 绕过 TUN 已验收，生产 gate 必须保持关闭。
 
-本节描述的 P2P v2 改动及 2026-10-05 测试结果来自相对当时已发布 `main` 的实现。代码推送现已获授权；
-v2.1.7 仍待代码推送完成且 CI 全绿后发布。
+2026-10-05 P2P v2 隔离验证历史记录（来自 v2.1.7 发布前实现快照；v2.1.7 及后续版本已发布）：
 
 2026-10-05 普通 P2P 与原有 Noise 回归套件 30 targets 通过，包括因 socket 权限限制
 单独运行的非特权 loopback 检查；原有 Noise handshake/exporter 两个目标也通过。
@@ -136,13 +130,34 @@ THIRD_PARTY_LIBRARY_DIR=third-party scripts/coverage.sh
 
 该脚本用 Clang、`ENABLE_TESTS=ON` 和 `ENABLE_COVERAGE=ON` 配置根项目，因此需要完整的原生依赖目录布局。根覆盖率插桩不支持 MSVC。
 
+### 独立 ASan/UBSan 套件
+
+```bash
+scripts/run-cpp-asan-tests.sh
+```
+
+该脚本在 `build/test-asan` 中以 `ENABLE_SANITIZERS=ON` 配置独立 C++ 套件、构建并运行 CTest，启用泄漏检测与 stack-use-after-return 检查（WSL 下通过 `setarch $(uname -m) -R` 关闭 ASLR）。
+
 ### 生命周期 sanitizer targets
 
 ```bash
 scripts/run-lifecycle-sanitizers.sh
 ```
 
-该脚本以 `ENABLE_SANITIZERS=ON` 配置独立 C++ 项目，默认使用 `clang++`，并构建/运行五个指定的生命周期、路由和 DNS targets。它适用于生命周期敏感的改动；它不会构建完整原生可执行程序。
+该脚本以 `ENABLE_SANITIZERS=ON` 配置独立 C++ 项目，默认使用 `clang++`，并构建/运行 11 个指定的生命周期、路由和 DNS targets（`runtime_lifecycle_test`、`runtime_stop_pipeline_test`、`client_lifecycle_stress_test`、`network_recovery_journal_test`、`network_ownership_test`、`route_coordinator_test`、`route_snapshot_contract_test`、`windows_route_snapshot_test`、`route_platform_adapters_test`、`linux_route_platform_contract_test` 和 `dns_controller_test`）。它适用于生命周期敏感的改动；它不会构建完整原生可执行程序。
+
+### 可选 corocc 协程后端
+
+可选协程后端需要先准备固定版本的 `corocc` 源码树，并分别运行默认套件与启用 `ENABLE_COROCC=1` 的独立 ASan、TSan 构建：
+
+```bash
+bash tools/prepare_corocc.sh
+ENABLE_COROCC=1 bash scripts/run-cpp-tests.sh
+ENABLE_COROCC=1 bash scripts/run-cpp-asan-tests.sh
+ENABLE_COROCC=1 bash scripts/run-cpp-tsan-tests.sh
+```
+
+命令与覆盖范围见 [corocc 测试说明](COROCC_BACKEND_CN.md)，实测见[验证记录](COROCC_VALIDATION_CN.md)。保护页 death test 仅在可选 guard 构建（`-DPPP_COROCC_GUARD_STACK=ON`）的子进程运行。
 
 ### ThreadSanitizer
 
@@ -192,14 +207,49 @@ M3 并发覆盖包括 `spsc_handoff_test`、`xtcp_direct_handoff_test`、
 不能视为多线程 runtime 验证。TSan 通过只说明实际执行的离线路径，不能证明 VPN
 会话工作正常。
 
-## Runtime contract 前提
+## Runtime contract、Fuzz、XTCP、多路径与治理检查
 
-`bash scripts/test-runtime-contract.sh cpp` 假定 `build/test` 已存在。先配置独立项目；该脚本随后在检查共享 fixture hashes 后，只构建并运行 `runtime_snapshot_test`。
+### Runtime contract 检查
+
+`bash scripts/test-runtime-contract.sh` 先通过 `python3 tools/check_runtime_fixture_hashes.py` 和 `tests.tooling.test_runtime_fixture_hashes` 校验共享 fixture hashes，再按需运行 `cpp`、`dart` 或 `swift` 的 runtime-snapshot 契约测试：
 
 ```bash
+bash scripts/test-runtime-contract.sh hashes
 cmake -S tests/cpp -B build/test -G Ninja
 bash scripts/test-runtime-contract.sh cpp
 ```
+
+### XTCP 故障注入套件
+
+如需脱离嵌入式构建单独验证固定版本 XTCP 协议栈（开启校验和校验、测试与基准）：
+
+```bash
+bash tools/prepare_xtcp.sh
+bash tools/run_xtcp_fault_suite.sh        # 故障注入子集 + bench_throughput
+bash tools/run_xtcp_fault_suite.sh --full # 完整上游 XTCP CTest 套件
+```
+
+### VMUX libFuzzer targets
+
+可选 libFuzzer targets（`vmux_ack_frame_fuzz`、`vmux_fec_frame_fuzz`、`vmux_flow_control_fuzz`）用于在不启动 PPP 或修改宿主网络状态的前提下测试不可信 VMUX 可靠性与流控字节输入。使用 Clang 与 `-DENABLE_VMUX_FUZZ=ON` 配置 `tests/cpp`；命令见 [VMUX fuzz targets](../../tests/fuzz/README.md)。
+
+### 多路径加密与集成检查
+
+- 使用 `python3 tests/crypto/multipath_reference_vectors.py`（在独立 venv 中安装 `tests/crypto/requirements-multipath.txt`）交叉验证多路径 Noise/AEAD 参考向量。
+- 在 Linux 网络命名空间中运行多路径受损与故障矩阵检查（`sudo python3 tests/integration/multipath/run.py ...`）；见 [Linux multipath impairment harness](../../tests/integration/multipath/README.md) 与[多路径验收记录](../testing/MULTIPATH_ACCEPTANCE_CN.md)。
+
+### 仓库治理与工具链测试
+
+```bash
+bash tools/check_include_boundaries.sh
+bash tools/check_vcxproj_sources.sh
+python3 tools/check_repository_layout.py
+python3 tools/check_docs.py
+python3 tools/docs_site.py build
+python3 -m unittest discover -s tests/tooling -v
+```
+
+`tests/tooling/*` 存放 CI 运行的 Python `unittest` 架构边界、静态接线、文档治理、CI 契约和 runtime 契约检查。
 
 ## 其他已提交组件测试
 
@@ -241,13 +291,12 @@ bash scripts/test-runtime-contract.sh cpp
 `ENABLE_XTCP=ON`，但关闭 `ENABLE_IO_URING`、`ENABLE_SYSNAT`、`ENABLE_SIMD` 和
 `ENABLE_SSEA_SIMD`；Linux `-modern` 包全部开启，并要求 Linux 5.10+、BPF/TC
 权限以及支持所选 SIMD 等级的 CPU。
-Android、macOS 和 Windows 由各自 workflow 显式传入平台值。Windows MSBuild 可用
-`__SIMD__`。
+Android、macOS 和 Windows 由各自 workflow 显式传入平台值。Windows MSBuild 可用 `/p:OpenPPP2EnableSimd=false` 关闭 `__SIMD__`。
 
 ## 当前 CI 覆盖
 
 网络控制面生命周期的合同、Issue 拆分和平台验收边界见[VPN 网络生命周期合同](../architecture/NETWORK_LIFECYCLE_CONTRACT_CN.md)。其中的离线测试和真实系统测试是两种不同证据；通过 CTest 不等于 Windows DNS、路由或代理已在实机恢复。
 
-`.github/workflows/test.yml` 是主单元测试 workflow。它运行独立 C++/覆盖率路径、独立的完整套件 ThreadSanitizer job、生命周期 sanitizer、Guardian 和 Go 检查、Flutter 测试以及 iOS 逻辑测试。它**不**运行实验性 Desktop Client 的 npm 或 Cargo 测试命令。
+`.github/workflows/test.yml` 是主单元测试 workflow。它运行独立 C++/覆盖率路径（含 `tools/check_include_boundaries.sh`、`tools/check_vcxproj_sources.sh`、`tools/check_repository_layout.py`、`tools/check_docs.py`、`tests/tooling/*`、`tools/prepare_xtcp.sh` 及上游 XTCP 测试、Linux 命名空间路由/DNS 回滚），独立的完整套件 ThreadSanitizer job、生命周期 sanitizer、P2P v2 隔离 ASan/UBSan、Guardian 和 Go 检查、Desktop Client 前端与 Rust 检查（`desktop-rust` 在 Ubuntu 和 Windows 上运行 `npm ci`、`npm test`、`npm run build` 和 `cargo test --locked`）、Flutter 测试以及 iOS 逻辑测试。
 
 原生构建 workflows 与这个单元测试 workflow 分开。宣称某个平台或特性已由 CI 覆盖前，请阅读对应 workflow。

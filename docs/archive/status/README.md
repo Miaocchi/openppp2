@@ -20,4 +20,3 @@ These records capture historical execution state, validation scenarios, and defe
 - [P2P networking manual validation scenarios](P2P_MANUAL_VALIDATION.md)
 
 Do not infer current support, defect state, or release readiness from an archived status record; follow its current replacement where one is provided.
-***

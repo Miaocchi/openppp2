@@ -6,10 +6,10 @@
 
 **Type:** iOS native runtime build, XCFramework, and Packet Tunnel integration
 
-**Last verified:** 2026-07-22
+**Last verified:** 2026-12-06
 
 This directory contains the iOS-specific native runtime and the support needed by the app/Network Extension in `App/`. It is an internal platform integration surface, not a general-purpose Swift package or a released iOS distribution channel.
->
+
 > **Audience:** iOS C++/Swift, Network Extension, and packaging maintainers evaluating this repository's app integration.
 > **Build/runtime boundary:** This directory builds the native static library/XCFramework; the host app, Packet Tunnel extension, signing, entitlements, and device runtime live under [`App/`](App/README.md). A successful archive build does not prove an entitled VPN connection.
 > **Canonical next page:** [iOS app and Packet Tunnel guide](App/README.md) for app targets, signing, packaging, and device validation.
@@ -21,6 +21,7 @@ This directory contains the iOS-specific native runtime and the support needed b
 - iOS deployment target **15.0**;
 - `_IPHONE`/`IPHONE` compile definitions instead of the macOS path;
 - the callback-based `TapIos` implementation, because an iOS app receives packets through `NEPacketTunnelFlow` rather than a `utun` file descriptor;
+- `OPENPPP2_P2P_V2_PRODUCTION=1` via the `ENABLE_P2P_V2_PRODUCTION=ON` default (and `ENABLE_COROCC` forced `OFF` on iOS with Boost fcontext retained);
 - the C bridge declared by `OpenPPP2PacketTunnelBridge.h`.
 
 The target writes archives to:
@@ -66,7 +67,7 @@ cmake -S ios -B build/ios-device \
 cmake --build build/ios-device
 ```
 
-`OPENPPP2_IOS_EXTRA_INCLUDE_DIRS` is available for additional include paths. Do not use macOS headers/libraries as a substitute for iOS SDK artifacts.
+`OPENPPP2_IOS_EXTRA_INCLUDE_DIRS` is available for additional include paths. Note that `ios/CMakeLists.txt` also adds `/usr/local/include` and `/usr/local/opt/openssl/include` to `target_include_directories` (Homebrew paths on Intel macOS); ensure iOS-compatible Boost/OpenSSL headers are supplied cleanly and do not substitute macOS libraries for iOS SDK artifacts.
 
 ## Build OpenSSL for the app targets
 
@@ -90,7 +91,9 @@ This bridge is coupled to the checked-in host app and extension. It is not docum
 The actual host app and Network Extension live in [App/README.md](App/README.md). In particular:
 
 - a normal device VPN install requires an Apple-signed app/extension with the appropriate Network Extension and App Group entitlements;
+- `ios/sign-device-app.sh` signs an existing `OpenPPP2.app` bundle (including any embedded `.dylib` / `.debug.dylib`, `.framework`, and `OpenPPP2PacketTunnel.appex` with their entitlements and provisioning profiles) for ad-hoc device install;
 - `App/build-unsigned.sh` can build/package an unsigned IPA container, but that does not make it installable as a normal iOS VPN app;
+- `App/run-tests.sh` runs `swift test` in `ios/App/` for the `OpenPPP2LogicTests` host-app logic target;
 - `package-ipa.sh` and `sign-and-package-ipa.sh` package an existing `.app` bundle; they do not remove the need for correct provisioning;
 - `package-ipk.sh` and fake-sign options are custom-install workflows, not normal App Store or device-distribution instructions.
 

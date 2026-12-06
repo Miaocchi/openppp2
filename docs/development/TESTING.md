@@ -1,14 +1,8 @@
 # Testing
 
-For the optional coroutine backend, run both normal suites plus separate corocc
-ASan and TSan builds. See [corocc commands and coverage](COROCC_BACKEND.md) and
-[recorded results](COROCC_VALIDATION.md). Sanitizer scripts disable ASLR with
-`setarch $(uname -m) -R` on WSL. Guard-page death tests run only in opt-in guard
-builds and use a child process.
-
 > Status: Active
 > Type: Development guide
-> Last verified: 2026-07-24
+> Last verified: 2026-12-06
 >
 > **Purpose:** Select and run the test entry point that actually covers the changed surface.
 > **Audience:** Contributors and CI maintainers.
@@ -72,9 +66,7 @@ The separate root-linked recovery target below uses the actual Exchanger. These
 checks do not establish Android device behavior, real NAT traversal or Linux
 SO_MARK bypass of TUN. Keep the production gate disabled.
 
-The P2P v2 changes and their 2026-10-05 test results described here are from the local
-implementation relative to the then-published `main` snapshot. Code push is now authorized;
-the v2.1.7 release remains pending until the push completes and CI is green.
+Historical 2026-10-05 P2P v2 validation snapshot (from the pre-v2.1.7 implementation; v2.1.7 and later releases have since shipped):
 
 On 2026-10-05 the ordinary P2P and existing Noise regression suite passed 30 targets, including
 separate unprivileged loopback runs for socket-restricted tests. Both existing
@@ -152,13 +144,34 @@ THIRD_PARTY_LIBRARY_DIR=third-party scripts/coverage.sh
 
 This script configures the root project with Clang, `ENABLE_TESTS=ON`, and `ENABLE_COVERAGE=ON`; it therefore requires the full native dependency layout. Root coverage instrumentation is not supported with MSVC.
 
+### Standalone ASan/UBSan suite
+
+```bash
+scripts/run-cpp-asan-tests.sh
+```
+
+The script configures `tests/cpp` in `build/test-asan` with `ENABLE_SANITIZERS=ON`, builds the standalone C++ suite, and runs CTest with `ASAN_OPTIONS` enabling leak detection and stack-use-after-return checks (disabling ASLR via `setarch $(uname -m) -R` on WSL).
+
 ### Lifecycle sanitizer targets
 
 ```bash
 scripts/run-lifecycle-sanitizers.sh
 ```
 
-The script configures the standalone C++ project with `ENABLE_SANITIZERS=ON`, defaults to `clang++`, and builds/runs five named lifecycle, route, and DNS targets. Use it for lifecycle-sensitive changes; it is not a build of the complete native executable.
+The script configures the standalone C++ project with `ENABLE_SANITIZERS=ON`, defaults to `clang++`, and builds/runs eleven named lifecycle, route, and DNS targets (`runtime_lifecycle_test`, `runtime_stop_pipeline_test`, `client_lifecycle_stress_test`, `network_recovery_journal_test`, `network_ownership_test`, `route_coordinator_test`, `route_snapshot_contract_test`, `windows_route_snapshot_test`, `route_platform_adapters_test`, `linux_route_platform_contract_test`, and `dns_controller_test`). Use it for lifecycle-sensitive changes; it is not a build of the complete native executable.
+
+### Optional corocc coroutine backend
+
+For the optional coroutine backend, prepare the pinned `corocc` source tree first and run both normal suites plus separate `ENABLE_COROCC=1` ASan and TSan builds:
+
+```bash
+bash tools/prepare_corocc.sh
+ENABLE_COROCC=1 bash scripts/run-cpp-tests.sh
+ENABLE_COROCC=1 bash scripts/run-cpp-asan-tests.sh
+ENABLE_COROCC=1 bash scripts/run-cpp-tsan-tests.sh
+```
+
+See [corocc commands and coverage](COROCC_BACKEND.md) and [recorded results](COROCC_VALIDATION.md). Guard-page death tests run only in opt-in guard builds (`-DPPP_COROCC_GUARD_STACK=ON`) and use a child process.
 
 ### ThreadSanitizer
 
@@ -209,14 +222,49 @@ the exercised offline paths, not a live VPN session.
 
 Key deterministic concurrency tests in this batch are `yield_context_test`, `spinlock_test`, `asynchronous_write_io_queue_test`, `dns_udp_relay_test`, `client_datagram_port_manager_test`, `protector_network_request_test`, `transmission_qos_concurrency_test`, `vdns_request_lifecycle_test`, `mapping_port_connect_reentrancy_test`, and `dns_controller_test`.
 
-## Runtime contract prerequisite
+## Runtime contract, fuzzing, XTCP, multipath, and governance checks
 
-`bash scripts/test-runtime-contract.sh cpp` assumes that `build/test` already exists. Configure the standalone project first; the script then builds and runs only `runtime_snapshot_test` after checking the shared fixture hashes.
+### Runtime contract checks
+
+`bash scripts/test-runtime-contract.sh` verifies fixture hashes via `python3 tools/check_runtime_fixture_hashes.py` and `tests.tooling.test_runtime_fixture_hashes`, and optionally runs the `cpp`, `dart`, or `swift` runtime-snapshot contract tests:
 
 ```bash
+bash scripts/test-runtime-contract.sh hashes
 cmake -S tests/cpp -B build/test -G Ninja
 bash scripts/test-runtime-contract.sh cpp
 ```
+
+### XTCP fault suite
+
+To test the vendored XTCP stack independently of the embedded runtime build (with checksum validation, tests, and benchmarks enabled):
+
+```bash
+bash tools/prepare_xtcp.sh
+bash tools/run_xtcp_fault_suite.sh        # fault-injection subset + bench_throughput
+bash tools/run_xtcp_fault_suite.sh --full # full upstream XTCP CTest suite
+```
+
+### VMUX libFuzzer targets
+
+Optional libFuzzer targets (`vmux_ack_frame_fuzz`, `vmux_fec_frame_fuzz`, `vmux_flow_control_fuzz`) exercise untrusted VMUX reliability and flow-control bytes without starting PPP or modifying host network state. Configure `tests/cpp` with Clang and `-DENABLE_VMUX_FUZZ=ON`; see [VMUX fuzz targets](../../tests/fuzz/README.md).
+
+### Multipath crypto and integration checks
+
+- Cross-check multipath Noise/AEAD reference vectors using `python3 tests/crypto/multipath_reference_vectors.py` (with `tests/crypto/requirements-multipath.txt` installed in a venv).
+- Run Linux namespace multipath impairment and fault-matrix checks (`sudo python3 tests/integration/multipath/run.py ...`); see [Linux multipath impairment harness](../../tests/integration/multipath/README.md) and [Multipath acceptance](../testing/MULTIPATH_ACCEPTANCE_CN.md).
+
+### Repository governance and tooling tests
+
+```bash
+bash tools/check_include_boundaries.sh
+bash tools/check_vcxproj_sources.sh
+python3 tools/check_repository_layout.py
+python3 tools/check_docs.py
+python3 tools/docs_site.py build
+python3 -m unittest discover -s tests/tooling -v
+```
+
+`tests/tooling/*` houses the Python `unittest` architectural, static-wiring, documentation, CI-contract, and runtime-contract checks run in CI.
 
 ## Other checked-in component tests
 
@@ -266,6 +314,6 @@ Windows MSBuild accepts `/p:OpenPPP2EnableSimd=false` to remove `__SIMD__`.
 
 The control-plane lifecycle contract, issue decomposition, and platform acceptance limits are documented in [VPN Network Lifecycle Contract](../architecture/NETWORK_LIFECYCLE_CONTRACT.md). Offline tests and real-system tests are separate evidence; passing CTest does not verify Windows DNS, route, or proxy restoration on a host.
 
-`.github/workflows/test.yml` is the primary unit-test workflow. It runs the standalone C++/coverage path, a separate full-suite ThreadSanitizer job, lifecycle sanitizers, Guardian and Go checks, Flutter tests, and iOS logic tests. It does **not** run the experimental Desktop Client's npm or Cargo test commands.
+`.github/workflows/test.yml` is the primary unit-test workflow. It runs the standalone C++/coverage path (including `tools/check_include_boundaries.sh`, `tools/check_vcxproj_sources.sh`, `tools/check_repository_layout.py`, `tools/check_docs.py`, `tests/tooling/*`, `tools/prepare_xtcp.sh` + upstream XTCP tests, and Linux namespace route/DNS rollback), a separate full-suite ThreadSanitizer job, lifecycle sanitizers, P2P v2 isolated ASan/UBSan, Guardian and Go checks, Desktop Client frontend and Rust checks (`desktop-rust` on Ubuntu and Windows via `npm ci`, `npm test`, `npm run build`, and `cargo test --locked`), Flutter tests, and iOS logic tests.
 
 Native build workflows are separate from that unit workflow. Read the relevant workflow before calling a platform or feature combination CI-covered.

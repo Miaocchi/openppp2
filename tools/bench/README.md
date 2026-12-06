@@ -1,8 +1,8 @@
 # openppp2 UDP 性能基准（Phase 0）
 
 可复现、可回归、能验收「基准性能 +10-15%」的 UDP 每包成本基准。设计见
-`docs/UDP_PERF_BASELINE_DESIGN.md`；
-每包成本分解与 Amdahl 收益见 `COST_BREAKDOWN.md`。
+[docs/archive/designs/UDP_PERF_BASELINE_DESIGN.md](../../docs/archive/designs/UDP_PERF_BASELINE_DESIGN.md)；
+每包成本分解与 Amdahl 收益见 [COST_BREAKDOWN.md](COST_BREAKDOWN.md)。
 
 ## 权威环境
 
@@ -44,11 +44,18 @@ apt-get install -y cmake libbenchmark-dev libssl-dev libboost-all-dev libjemallo
 
 ```sh
 cmake -S bench -B build-bench -DCMAKE_BUILD_TYPE=Release
+# 若 Boost 头文件不在 /usr/include、/usr/local/include 或 /opt/homebrew/include，可显式指定：
+# cmake -S bench -B build-bench -DCMAKE_BUILD_TYPE=Release -DOPENPPP2_BOOST_INCLUDE_DIR=/path/to/boost-include
 cmake --build build-bench            # 服务器上建议 nice -n 19 ... -j1 护同机服务
 ```
 
-产出 `bm_crypto`、`bm_crypto_chain`、`bm_allocator`、`bm_endpoint_serialize` 和
-`bm_packet_codec`。每个目标启动时先执行 round-trip/self-check。
+`run_micro.sh` 运行 5 个核心微基准：`bm_crypto`、`bm_crypto_chain`、`bm_allocator`、
+`bm_endpoint_serialize` 和 `bm_packet_codec`。`bench/CMakeLists.txt` 另定义了扩展目标
+（`bm_ssea`、`compat_check`、`evp_simd_test`、`allocator_stress`、`bm_checksum`、
+`bm_rib_lpm`、`bm_vmux_fec`、`bm_vmux_ack`、`bm_vmux_rtx`、`bm_vmux_reorder`，以及
+Linux 专属的 `bm_tun_write`、`bm_tcp_carrier`、`bm_tun_gso` 和可选的
+`-DENABLE_TUN_GSO_OUTPUT_PROBE=ON` 目标 `tun_gso_output_probe`）。核心微基准目标启动时先执行
+round-trip/self-check。
 
 ## 跑 + A/B 对比
 
@@ -73,11 +80,13 @@ python3 tools/bench/compare.py tools/bench/baseline/bm_crypto.json tools/bench/r
 | `bm_packet_codec`（BM4） | H5/H7：UDP/IP 完整编解码 | ✅ 已完成 |
 | `bm_crypto_chain`（BM1b） | H2：完整四层加密链与 allocs/iter | ✅ 已完成 |
 
-## 关键结果（512B，median，见 COST_BREAKDOWN.md）
+## 关键结果（median，见 `COST_BREAKDOWN.md` 与 `baseline/summary.json`）
 
-- **H4**：切 `simd-aes-*`，加密每包 3300→1063 ns；小包 64B 达 **12.7×**。仅改配置。
-- **H1**：`syncobj_` 锁 1→2 线程延迟 +48%、CPU 翻倍（并发串行化）。
-- 每包已测成本 H4 单项 **−41%**，远超 +10-15% 目标。
+以下基线采样于 `c8342f3` 的 WSL2 Linux x86-64 Release 构建（15 次重复中位数，PMU cycles 不可用）：
+
+- **H4（`bm_crypto`，切 `simd-aes-*` vs OpenSSL）：** AES-128-CFB 64B `834.8→68.1 ns/op`（**12.3×**）、512B `1375.7→344.8 ns/op`（**4.0×**）、1400B `2254.7→899.4 ns/op`（**2.5×**）；AES-256-CFB 64B `863.5→81.5 ns/op`（**10.6×**）、512B `1449.9→472.2 ns/op`（**3.1×**）、1400B `2722.2→1226.9 ns/op`（**2.2×**）。
+- **H2（`bm_crypto_chain`）与 Amdahl 整体改善：** 完整四层加密链（5 allocs/op）64B `2019.8→380.3 ns/op`（局部 **−81.2%**，已测 CPU 路径 Amdahl 总成本 `2393.3→753.9 ns/op`，**−68.5%**）；1400B `7044.5→4856.6 ns/op`（局部 **−31.1%**，已测 CPU 路径 Amdahl 总成本 `7546.1→5358.2 ns/op`，**−29.0%**）。
+- **H1（`bm_allocator`，`BM_AllocFree`）：** `syncobj_` 锁 1→2 线程延迟大幅上升（256B `281.0→670.7 ns/op`，**+138.7%**；1500B `266.3→603.6 ns/op`，**+126.6%**），吞吐从 3.56M / 3.75M pps 降至 1.49M / 1.66M pps。
 
 ## 测量陷阱（务必冻结，见 spec §7）
 

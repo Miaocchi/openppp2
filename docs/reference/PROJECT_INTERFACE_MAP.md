@@ -1,12 +1,12 @@
 # Project Interface Map
 > Status: Active
 > Type: Reference
-> Last verified: local workspace, 2026-10-07
+> Last verified: local workspace, 2026-12-06
 
 > **Purpose:** Inventory every discoverable OPENPPP2 interface and identify which surfaces are supported contracts, experiments, internal implementation details, or known gaps.
 > **Audience:** Users, operators, client authors, integrators, and maintainers.
 > **Status:** Current. This is a discovery map, not an ABI compatibility promise.
-> **Last verified against:** Local workspace source, 2026-10-07. Policy v2 is planned for v2.1.7, is absent from v2.1.6, and successful publication of v2.1.7 is not confirmed.
+> **Last verified against:** Local workspace source, 2026-12-06. Policy v2 shipped in v2.1.7; current mainline also includes post-v2.1.10.2/v2.1.10.3 experimental multipath (`client.multipath`, `server.multipath`) and `transport-auth` surfaces (disabled by default).
 > **Parent index:** [Reference](README.md) · **Chinese:** [项目接口全景图](PROJECT_INTERFACE_MAP_CN.md)
 
 ## How To Read This Map
@@ -27,15 +27,16 @@ This page is the canonical inventory for the project's callable and serialized b
 
 | Domain | Provider | Primary consumer | Input / output | Stability | Canonical detail |
 |---|---|---|---|---|---|
-| `ppp` process and CLI | C++ executable | Users, service managers, scripts | Arguments and files / exit status, logs, TUI | **Stable** with gaps; policy commands planned for v2.1.7, release unconfirmed | [CLI reference](CLI_REFERENCE.md) |
-| `appsettings.json` | C++ configuration loader | Users and platform clients | JSON / normalized runtime policy | **Stable** de facto; `client.policy` v2 planned for v2.1.7, release unconfirmed | [Configuration](CONFIGURATION.md) |
+| `ppp` process and CLI | C++ executable | Users, service managers, scripts | Arguments and files / exit status, logs, TUI | **Stable** with gaps; policy commands shipped in v2.1.7 | [CLI reference](CLI_REFERENCE.md) |
+| `appsettings.json` | C++ configuration loader | Users and platform clients | JSON / normalized runtime policy | **Stable** de facto; `client.policy` v2 shipped in v2.1.7; `multipath` and `transport-auth` are **Experimental** | [Configuration](CONFIGURATION.md) |
 | Connection URI | C++ client | Users and profile/subscription producers | `ppp://` / `tcp://`, `ws://`, `wss://` | **Stable** | [Configuration](CONFIGURATION.md) |
 | Tunnel wire protocol | C++ client/server | OPENPPP2 peers | Encrypted frames, handshake, opcodes, INFO JSON | **Stable** de facto | [Packet formats](PACKET_FORMATS.md), [link layer](LINKLAYER_PROTOCOL.md) |
 | Runtime snapshot JSON v1 | C++ runtime | TUI, Android, iOS | Versioned JSON snapshot | **Stable** | [UI runtime contract](UI_RUNTIME_CONTRACT.md) |
 | Go manager admin API | `go/ppp` | Embedded `/admin/`, operators | HTTP JSON and subscription JSON | **Stable** for `/api/v1`; legacy routes are internal compatibility surfaces | [Management backend](../guides/MANAGEMENT_BACKEND.md) |
 | C++–Go control link | C++ server and `go/ppp` | Repository server components | Length-prefixed JSON over WebSocket | **Internal** | [Management backend](../guides/MANAGEMENT_BACKEND.md) |
 | Guardian API | `go/guardian` | Guardian WebUI and operators | HTTP JSON, SSE | **Experimental** | `go/guardian/api/router.go` |
-| Android Flutter bridge | Flutter/Kotlin/JNI | Bundled Android app | Method/EventChannel, Intent, JNI, private files | **Internal** | `android/lib/vpn_service.dart`, `android/libopenppp2.cpp` |
+| Desktop client | `desktop/client` (Tauri 2 + Svelte) | Desktop evaluators | Profiles/preferences / generated `appsettings.json`, `--stats-json`, child `ppp` | **Experimental** (no installer or release package) | [Desktop Client](../getting-started/DESKTOP_CLIENT.md) |
+| Android Flutter bridge | Flutter/Kotlin/JNI | Bundled Android app | MethodChannel, Intent, JNI, file-backed state | **Internal** | `android/lib/vpn_service.dart`, `android/libopenppp2.cpp` |
 | iOS Packet Tunnel bridge | Swift/C ABI | Bundled iOS app and extension | Provider messages, C callbacks, App Group files | **Internal** | `ios/OpenPPP2PacketTunnelBridge.h` |
 | TUI commands | `ConsoleUI` | Interactive operators | Line commands / rendered terminal state | **Experimental** | `ppp/app/ConsoleUI.cpp` |
 | Platform adapters | Windows, Linux, Darwin, mobile code | C++ runtime | TAP/TUN, routes, DNS, socket protection | **Internal** | platform directories and [platform guide](../guides/PLATFORMS.md) |
@@ -47,7 +48,8 @@ This page is the canonical inventory for the project's callable and serialized b
 | `ppp` executable | `--mode=server` (default), `client`, or `proxy`; loads configuration and starts `PppApplication` | Full tunnel normally needs root/Administrator; proxy-only retains native client routing/DNS policy while avoiding desktop host-route installation and system-DNS takeover | **Stable** | `main.cpp`, `ppp/app/ApplicationConfig.cpp`, `ppp/app/PppApplication.*` | No formal exit-code table |
 | Go manager executable | Managed mode with MySQL/Redis, or no-argument standalone subscription manager | Long-running HTTP/WebSocket service; persists standalone state | **Stable** | `go/main.go`, `go/ppp/Configuration.go`, `go/ppp/ManagedServer.go` | Operational shutdown and data migration contracts are not centrally specified |
 | Guardian executable/service | Supervises binaries, profiles, instances, logs, and service installation | Host administration privileges may be required | **Experimental** | `go/guardian/main.go`, `go/guardian/api/router.go` | Host-path access and most handlers lack direct API coverage |
-| Android `VpnService` | Bundled Flutter UI starts/stops native tunnel in `:vpn` process | Requires user VPN approval and foreground service; service is not exported | **Internal** | `android/android/app/src/main/.../PppVpnService.kt` | Cross-process event delivery defect; see gaps |
+| Desktop client shell | Tauri/Svelte shell spawns local `ppp` (`--mode=proxy\|client`, `--config`, `--stats-json`) and runs offline `ppp policy` checks | Virtual-adapter mode requires elevation; bundling disabled | **Experimental** | `desktop/client/src-tauri/src/`, `desktop/client/src/` | No supported installer or release package; live GUI/network checks remain manual |
+| Android `VpnService` | Bundled Flutter UI starts/stops native tunnel in `:vpn` process | Requires user VPN approval and foreground service; service is not exported | **Internal** | `android/android/app/src/main/.../PppVpnService.kt` | File-backed cross-process polling in release; debug builds strip `android:process` (see gaps) |
 | iOS Packet Tunnel extension | App saves a `NETunnelProviderManager` profile and starts the extension | Requires Network Extension entitlement and user approval | **Internal** | `ios/App/OpenPPP2/VPNController.swift`, `PacketTunnelProvider.swift` | No real extension/native-library integration build in Actions |
 
 ## 2. Command-Line Interface
@@ -56,9 +58,9 @@ The supported command surface is grouped below. Exact aliases, defaults, parsing
 
 | Group | Accepted switches | Stability / notes |
 |---|---|---|
-| Role and configuration | `--mode`, `--config`, `--proxy-http-port`, `--proxy-socks-port` | **Stable** |
+| Role and configuration | `--mode`, `--config`, `--proxy-http-port`, `--proxy-socks-port`, `--proxy-subnet`, `--stats-json` | **Stable** |
 | Runtime policy | `--rt`, `--dns`, `--tun-flash`, `--auto-restart`, `--link-restart`, `--block-quic`, `--firewall-rules`, `--lwip`, `--vbgp` | **Stable** |
-| Policy tools (workspace implementation) | `ppp policy check`, `explain`, `init`, `export`, `status`, `update`, `migrate` | Planned for v2.1.7; absent from v2.1.6; v2.1.7 publication is unconfirmed |
+| Policy tools | `ppp policy check`, `explain`, `init`, `export`, `status`, `update`, `migrate` | **Stable** (shipped in v2.1.7) |
 | Adapter and address | `--nic`, `--ngw`, `--tun`, `--tun-ip`, `--tun-ipv6`, `--tun-gw`, `--tun-mask` | **Stable** |
 | Tunnel behavior | `--tun-vnet`, `--tun-host`, `--tun-static`, `--tun-promisc`, `--tun-ssmt`, `--tun-route`, `--tun-protect`, `--tun-lease-time-in-seconds` | **Stable** |
 | MUX | `--tun-mux`, `--tun-mux-acceleration`, `--mux-mode`, `--mux-mode-turbo` | `compat`, `flow`, and `balance` are **Stable** de facto; `stripe` is **Experimental** |
@@ -67,7 +69,7 @@ The supported command surface is grouped below. Exact aliases, defaults, parsing
 | Utilities | `--help`, `--pull-iplist` | **Stable** |
 | Windows helper actions | Driver, route, DNS, proxy, and network-reset helpers, including parser-accepted `--set-http-proxy` | **Stable**, Windows-only, frequently exit after the action |
 
-**Gap:** the generated help banner is not the complete parser contract. `--set-http-proxy` is accepted by the parser but absent from both help and the detailed CLI reference; other switches such as `--mux-mode-turbo` have also drifted from help. Automation must check parser source until a machine-readable option registry exists.
+**Gap:** the generated help banner (`ppp/app/ApplicationHelp.cpp`) is not the complete parser contract. `--set-http-proxy` and `--mux-mode-turbo` are accepted by the parser (`ApplicationConfig.cpp`) and documented in [CLI Reference](CLI_REFERENCE.md), though omitted from the `--help` banner. Automation must check parser source until a machine-readable option registry exists.
 
 ## 3. JSON Configuration
 
@@ -77,32 +79,33 @@ The supported command surface is grouped below. Exact aliases, defaults, parsing
 |---|---|---|---|---|
 | `concurrent`, `vmem` | Execution concurrency and memory policy | Core runtime | **Stable** | `ppp/configurations/AppConfiguration.*` |
 | `key` | Cipher, transport, masking, shuffle, delta, and key material | Both peers | **Stable**, security-sensitive | same |
+| `transport-auth` | Keyring metadata, secret-file paths, and handshake timeout for PSK authentication | Transport handshake | **Experimental** (disabled by default) | same |
 | `tcp`, `udp`, `websocket`, `cdn` | Carrier listeners, connect policy, TLS/WS, and port modes | Transport layer | **Stable** | same |
 | `mux` | Multiplexing mode and limits | Transport/runtime | `compat`/`flow`/`balance` **Stable** de facto; `stripe` and live control **Experimental** | same |
-| `server` | Pools, mappings, backend, policies, IPv6, accounting identity | Server runtime | **Stable** | same |
-| `client` | Server URI, reconnection, bandwidth, proxy, legacy `client.routing`, and workspace `client.policy` v2 planned for v2.1.7; runtime mode is controlled by top-level `--mode` and `client.proxy-only` | Client runtime | Legacy fields **Stable** de facto; v2 release unconfirmed | same |
+| `server` | Pools, mappings, backend, policies, IPv6, accounting identity, `server.multipath`, `server.transport-auth` | Server runtime | Core fields **Stable**; `multipath` and `transport-auth` **Experimental** | same |
+| `client` | Server URI, reconnection, bandwidth, proxy, legacy `client.routing`, `client.policy` v2, `client.multipath`, `client.transport-auth`; runtime mode is controlled by top-level `--mode` and `client.proxy-only` | Client runtime | Legacy fields **Stable** de facto; `client.policy` v2 **Stable**; `multipath` and `transport-auth` **Experimental** | same |
 | `ip`, `virr`, `vbgp` | Address, route/rule, and route propagation inputs | Network switcher | **Stable** de facto | same |
 | `dns` | Resolver, interception, fallback, cache, and policy | Client/server DNS runtime | **Stable** de facto | same |
 | `telemetry` | Exporter, signal, sampling, and resource attributes | Diagnostics/platform bridges | **Experimental** | same |
 | `p2p` | Direct-channel discovery, signaling, transport, and fallback | Client/server P2P runtime | **Experimental** | same |
 | `geo-rules` | Geographical routing/rule sources and behavior | Route/DNS policy | **Experimental** | same |
 
-`client.routing` remains a supported legacy client IP/DNS policy source. In the workspace implementation planned for v2.1.7 (absent from v2.1.6; release success unconfirmed), `client.policy` v2 is a separate versioned source and conflicts with legacy policy fields rather than merging with them. Runtime mode remains selected by top-level `--mode` and `client.proxy-only`. `proxy-only` suppresses desktop host-route and system-DNS takeover; mobile bridges keep only the minimal interface/subnet route and do not publish default routes, system DNS, or the local HTTP proxy. See [Configuration](CONFIGURATION.md) and [CLI Reference](CLI_REFERENCE.md) for field and command contracts.
+`client.routing` remains a supported legacy client IP/DNS policy source. Introduced in v2.1.7, `client.policy` v2 is a separate versioned source and conflicts with legacy policy fields rather than merging with them. `client.multipath`, `server.multipath`, and `transport-auth` are **Experimental** and disabled by default. Runtime mode remains selected by top-level `--mode` and `client.proxy-only`. `proxy-only` suppresses desktop host-route and system-DNS takeover; mobile bridges keep only the minimal interface/subnet route and do not publish default routes, system DNS, or the local HTTP proxy. See [Configuration](CONFIGURATION.md) and [CLI Reference](CLI_REFERENCE.md) for field and command contracts.
 
-### Policy v2 internal components (workspace implementation planned for v2.1.7)
+### Policy v2 internal components
 
-The following paths describe local source boundaries. They are not SDK interfaces, and their inclusion in a successful v2.1.7 release is not confirmed.
+The following paths describe internal source boundaries; they are not external SDK interfaces.
 
 | Boundary | Responsibility | Classification |
 |---|---|---|
-| `ppp/app/ApplicationPolicyCommand.cpp` | Dispatches the seven `ppp policy` commands and emits text/JSON reports and exit statuses. | Internal CLI implementation; planned for v2.1.7 |
-| `ppp/app/client/policy/PolicySourceLoader.cpp`, `PolicyCompiler.cpp`, `PolicyEvaluator.h` | Loads v2 sources, validates/compiles rules, and computes route/DNS decisions. | Internal policy engine; planned for v2.1.7 |
-| `ppp/app/client/policy/PolicyRuntime.cpp` | Publishes immutable policy snapshots and coordinates runtime decisions. | Internal runtime boundary; planned for v2.1.7 |
-| `ppp/app/client/dns/PolicyResolverService.cpp` | Resolves policy-selected DNS through configured upstream transport and cache/coalescing services. | Internal DNS boundary; planned for v2.1.7 |
-| `ppp/app/client/policy/DurablePolicyBundle.cpp`, `PolicyUpdateService.cpp` | Stores validated current/previous bundles and fetches, validates, then prepares or publishes updates. | Internal persistence/update boundary; planned for v2.1.7 |
-| `ppp/app/client/policy/LegacyPolicyAdapter.cpp`, `LegacyPolicyMigration.cpp` | Adapts legacy inputs when v2 is absent and writes reviewable migration drafts. | Internal compatibility boundary; planned for v2.1.7 |
+| `ppp/app/ApplicationPolicyCommand.cpp` | Dispatches the seven `ppp policy` commands and emits text/JSON reports and exit statuses. | Internal CLI implementation |
+| `ppp/app/client/policy/PolicySourceLoader.cpp`, `PolicyCompiler.cpp`, `PolicyEvaluator.h` | Loads v2 sources, validates/compiles rules, and computes route/DNS decisions. | Internal policy engine |
+| `ppp/app/client/policy/PolicyRuntime.cpp` | Publishes immutable policy snapshots and coordinates runtime decisions. | Internal runtime boundary |
+| `ppp/app/client/dns/PolicyResolverService.cpp` | Resolves policy-selected DNS through configured upstream transport and cache/coalescing services. | Internal DNS boundary |
+| `ppp/app/client/policy/DurablePolicyBundle.cpp`, `PolicyUpdateService.cpp` | Stores validated current/previous bundles and fetches, validates, then prepares or publishes updates. | Internal persistence/update boundary |
+| `ppp/app/client/policy/LegacyPolicyAdapter.cpp`, `LegacyPolicyMigration.cpp` | Adapts legacy inputs when v2 is absent and writes reviewable migration drafts. | Internal compatibility boundary |
 
-Only Linux HTTP/UDP/DNS upstream, update, and Fake-IP behaviors have the evidence summarized in [the live report](../testing/DNS_ROUTING_POLICY_LINUX_LIVE_CN.md). HTTPS and some proxy TCP paths remain unverified, and Windows/macOS/Android/iOS were not built or run. v2.1.7 publication is not confirmed.
+Live Linux policy verification covers HTTP/UDP/DNS upstream, update, and Fake-IP behavior as summarized in [the live report](../testing/DNS_ROUTING_POLICY_LINUX_LIVE_CN.md); HTTPS, some proxy TCP paths, and full non-Linux device acceptance retain the limits noted there.
 
 Complete fields and a full template are in [Configuration](CONFIGURATION.md). Platform profile stores wrap this JSON but do not replace its contract.
 
@@ -298,7 +301,7 @@ Creating a supported native SDK would require a deliberately small installed hea
 | Windows | Wintun/TAP, route/DNS/proxy helpers, service/process helpers | Administrator for adapter and network changes | `windows/`, `TapWindows.*` | Helper exit/error behavior lacks one contract table |
 | Linux | TUN, route/rule/DNS operations, optional io_uring/SYSNAT | root/CAP_NET_ADMIN | `linux/`, `TapLinux.*` | Distribution-specific command/rollback behavior needs integration coverage |
 | macOS | utun, route/DNS operations | root for desktop tunnel | `darwin/`, `TapDarwin.*` | macOS build is not iOS extension validation |
-| Android | `VpnService`, protected sockets, JNI callbacks; proxy-only keeps only the minimal interface/subnet route while native client policy remains active | user VPN approval; service owns TUN fd | `android/` | Cross-process runtime snapshot defect and sparse device tests |
+| Android | `VpnService`, protected sockets, JNI callbacks; proxy-only keeps only the minimal interface/subnet route while native client policy remains active | user VPN approval; service owns TUN fd | `android/` | Debug builds collapse `:vpn` into app process; sparse real-device coverage |
 | iOS | Packet Tunnel, C callback bridge, App Group; proxy-only keeps only the minimal interface/subnet route while native client policy remains active | entitlement and provider-owned packet flow | `ios/` | Native library and provider IPC not built end-to-end in CI |
 
 ## 15. Errors, Diagnostics, Telemetry, And Persistence
@@ -322,7 +325,7 @@ Creating a supported native SDK would require a deliberately small installed hea
 | Entrypoint | Output / purpose | Stability | Coverage gap |
 |---|---|---|---|
 | Root CMake and `bash build-openppp2-by-builds.sh [third-party-root]` | Builds seven non-baseline Linux amd64 variants with root CMake as `bin/openppp2-linux-amd64-*.zip`. Run `bash tools/prepare_xtcp.sh` first; local `-simd` packages retain AVX2. | **Stable developer interface** | Root build is separate from unit-test CMake |
-| `build_windows.bat` | Windows x86/x64 Ninja builds | **Stable developer interface** | Environment/toolchain discovery is machine-dependent |
+| `build_windows.bat` | Windows `x86`/`x64`/`arm64`/`all` Ninja builds (with optional `xtcp`) | **Stable developer interface** | Environment/toolchain discovery is machine-dependent |
 | `android/CMakeLists.txt`, build scripts | Four Android `libopenppp2.so` ABIs | **Internal build interface** | Hard-coded third-party defaults; no JNI export check |
 | `ios/CMakeLists.txt` | `libopenppp2_ios.a` | **Experimental build interface** | Not built by current Actions |
 | `go test ./...`, `go build ./...` | Go manager and Guardian checks | **Stable developer interface** | Guardian handler coverage is sparse |

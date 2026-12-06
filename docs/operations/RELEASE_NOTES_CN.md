@@ -1,20 +1,26 @@
-# OpenPPP2 v2.1.10.2
+# OpenPPP2 v2.1.10.2 / v2.1.10.3
 
 > Status: Release preparation
 > Type: Release notes
-> Last verified: 2026-11-22
+> Last verified: 2026-12-06
 > Parent index: [运维](README_CN.md) · English: [Release notes](RELEASE_NOTES.md)
 
-以下内容描述当前 main 修订版计划发布的 `v2.1.10.2`。精确的标签、必需
-CI、打包制品、校验和及发布状态，以 GitHub release 工作流的结果为准。
+以下内容说明当前 `v2.1.10.2` 基线（源码 `CMakeLists.txt` 与 `ppp/stdafx.h` 当前仍报告 `2.1.10.2`）、`v2.1.10.3` 标签（`cc1252eb`）以及随后合入 `main` 的更新。精确的已发布标签、必需 CI、打包制品、校验和及发布状态，以 GitHub release 工作流（`.github/workflows/release.yml`）和 GitHub Releases 的结果为准；不要把尚未打 tag 的 `main` 提交推断为已发布制品。
 
 ## 小版本修复
 
-- 修复合并后的 VMUX 接收语义回归测试闭合问题，确保发布测试目标可以编译。
-
+- `v2.1.10.3`（`cc1252eb`）：为 VMUX pacing oracle 改用可移植端点格式化，修正跨平台编译兼容性。
+- `v2.1.10.2`（`0b27cc5d`）：修复合并后的 VMUX 接收语义回归测试闭合问题，确保发布测试目标可以编译。
 - 加固多路径选路、可靠性 ACK/重传记账、整帧准入、pacing 状态和传输写入记账。
 - 增加调度器、重传、接收语义、pacing、SIMD 尾部和集成遥测回归覆盖。
 - 隔离三路径上下行实验达到约 89.4% 的合计业务利用率。多路径仍默认关闭，持续 95% 验收目标尚未完成。
+
+### 后续主线更新（`v2.1.10.3` 之后）
+
+- **多路径 URL 端点简写（`PR #161`）：**`client.multipath.paths[]` 支持使用 `url` 简写（例如 `wss://vpn.example.com[203.0.113.10]:443/tun`），同步更新内核配置解析、桌面客户端配置辅助逻辑与测试。
+- **多路径 0-RTT 与承载恢复（`PR #163`）：**减少多路径承载准入往返次数，并缩短承载恢复与会话恢复路径。
+- **多路径安全记录缓冲优化（`PR #164`）：**在 Noise/AEAD 多路径安全通道路径上避免临时安全记录缓冲分配。
+
 ## 重点变化
 
 ### 多路径仍为实验性功能
@@ -28,8 +34,7 @@ CI、打包制品、校验和及发布状态，以 GitHub release 工作流的�
 
 多路径**默认关闭**。当前证据仅覆盖隔离的 VMUX TCP 实验场景，不能据此
 承诺完整 VPN 流量、UDP relay、P2P、FRP、CDN 部署、故障连续性、全路径恢复、
-跨平台行为或带宽聚合的生产支持。受控评估前请阅读[多路径 rollout 边界]
-(MULTIPATH_ROLLOUT_CN.md)和[验收记录](../testing/MULTIPATH_ACCEPTANCE_CN.md)。
+跨平台行为或带宽聚合的生产支持。受控评估前请阅读[多路径 rollout 边界](MULTIPATH_ROLLOUT_CN.md)和[验收记录](../testing/MULTIPATH_ACCEPTANCE_CN.md)。
 
 ### 传输、加密与可靠性
 

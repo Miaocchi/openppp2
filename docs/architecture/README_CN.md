@@ -1,7 +1,7 @@
 # 架构
 > Status: Active
 > Type: Documentation index
-> Last verified: source paths cited by the linked pages, 2026-07-22
+> Last verified: source paths cited by the linked pages, 2026-12-06
 >
 > **用途：**导航原生 `ppp` 运行时的、已按源码核对的架构文档。
 > **适用对象：**贡献者、运维与评审者。
@@ -24,7 +24,7 @@
 
 - [系统架构](ARCHITECTURE_CN.md) · [English](ARCHITECTURE.md)
 - [启动与生命周期](STARTUP_AND_LIFECYCLE_CN.md) · [English](STARTUP_AND_LIFECYCLE.md)
-- [网络生命周期合同](NETWORK_LIFECYCLE_CONTRACT_CN.md)
+- [网络生命周期合同](NETWORK_LIFECYCLE_CONTRACT_CN.md) · [English](NETWORK_LIFECYCLE_CONTRACT.md)
 - [网络生命周期 Issue 拆分包](NETWORK_LIFECYCLE_ISSUES.md)
 - [客户端架构](CLIENT_ARCHITECTURE_CN.md) · [English](CLIENT_ARCHITECTURE.md)
 - [服务端架构](SERVER_ARCHITECTURE_CN.md) · [English](SERVER_ARCHITECTURE.md)
@@ -44,4 +44,4 @@
 
 [Linux 单虚拟网卡多队列模型](MULTIQUEUE_TUN_MODEL_CN.md)记录当前 Linux 实现与建议的演进方向。它**不是**已经完成的队列对象架构，也不构成吞吐量保证；将它用于运维判断前请先阅读其状态块。
 
-公开配置和协议字段应以[参考](../reference/README_CN.md)下的页面为准。决策与旧版设计依据请查看 [ADR](../adr/README.md)、[设计](../design/README.md) 和[归档](../archive/README.md)；它们提供证据与背景，不会自动代表当前行为。
+公开配置和协议字段应以[参考](../reference/README_CN.md)下的页面为准。决策与旧版设计依据请查看 [ADR](../adr/README_CN.md)、[设计](../design/README_CN.md) 和[归档](../archive/README_CN.md)；它们提供证据与背景，不会自动代表当前行为。

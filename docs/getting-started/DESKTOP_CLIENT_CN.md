@@ -1,7 +1,7 @@
 # 桌面客户端
 > **支持状态：**实验性；仅用于从源码运行评估，当前验证目标为 Windows。不提供受支持的安装程序或发布包。
 > Type: Guide
-> Last verified: 2026-10-04
+> Last verified: 2026-12-06
 >
 > **用途：**用本仓库的 Tauri/Svelte client 管理器评估本地 `ppp` 可执行程序。
 > **适用对象：**拥有兼容本地 `ppp` 可执行程序的桌面开发者和评估人员。
@@ -72,7 +72,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - 断开时先向内核发送 Ctrl+C 并等待最多 5 秒完成路由和 DNS 回滚，超时才强制结束。
 - 连接会影响原生 client 进程。在真实主机使用非 proxy 网络模式前，请阅读[用户手册](USER_MANUAL_CN.md)以及平台和运维文档。
 
-仓库主单元测试 workflow 当前不运行 Desktop Client 的 `npm test` 或 Cargo 测试命令。修改此界面时，请运行相应本地检查。
+仓库主单元测试 workflow（`.github/workflows/test.yml`）会在 Ubuntu（`ubuntu-24.04`）和 Windows（`windows-2022`）上运行 `desktop-rust` 任务，执行 `npm ci`、`npm test`、`npm run build` 和 `cargo test --locked --manifest-path src-tauri/Cargo.toml`。不过真实桌面界面、外部内核联动和真实网络验收仍需本地验证；修改此界面时请同时运行相应的本地检查。
 
 ## 相关资料
 

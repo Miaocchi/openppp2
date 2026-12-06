@@ -1,0 +1,20 @@
+# Suppress vendored, generated, archive, lockfile, and data noise for ripgrep.
+# Pass `rg -u` (or `--no-ignore`) when inspecting ignored paths or running
+# checks that intentionally scan every file.
+common/lwip/
+common/json/
+ppp/ssl/root_certificates.hpp
+ppp/net/http/httplib.h
+go/guardian/webui/dist/
+docs/archive/
+tools/xtcp-patches/
+tools/bench/baseline/
+cacert.pem
+ip.txt
+*.patch
+*.lock
+*-lock.json
+*.dat
+*.vcxproj
+*.vcxproj.filters
+third-party/

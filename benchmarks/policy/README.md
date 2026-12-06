@@ -40,8 +40,9 @@ evaluation samples. `--rules N` selects a custom rule count and reports the
 scale as `custom`. The JSON contains the environment/build mode, rule counts,
 loader and compile times, domain/IP hit and miss p50/p95/p99 in nanoseconds,
 regex growth at 0/5/20/50 rules, reader latency during candidate preparation
-and commit, and peak RSS. Linux reports `getrusage.ru_maxrss` converted to
-bytes; unsupported platforms report zero. There are no machine-speed pass
+and commit, and peak RSS. Linux reports `getrusage.ru_maxrss` converted from KiB
+to bytes and macOS (`__APPLE__`) reports `getrusage.ru_maxrss` directly in bytes;
+unsupported platforms report zero. There are no machine-speed pass
 thresholds, and Debug and Release results should be compared separately.
 
 Temporary rule files are created outside the repository and removed after

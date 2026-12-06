@@ -34,4 +34,17 @@ OPENPPP2 reads a JSON file. If you're setting up your first connection, follow [
 - [Command-line options](CLI_REFERENCE.md) — startup flags, platform restrictions, and settings that override JSON.
 - [Error codes](ERROR_CODES.md) — look up a code reported at startup or during a connection.
 
+## Technical & protocol references
+
+Source-backed reference documents for maintainers and integrators (linked in the repository rather than the online handbook navigation):
+
+- [Project Interface Map](PROJECT_INTERFACE_MAP.md) — inventory of callable surfaces, stability labels, and known gaps.
+- [UI Runtime Contract](UI_RUNTIME_CONTRACT.md) — versioned runtime snapshot JSON v1 shared across TUI, desktop, Android, and iOS.
+- [Link-Layer Protocol](LINKLAYER_PROTOCOL.md) — internal tunnel link-layer opcodes and payload layouts.
+- [Packet Formats](PACKET_FORMATS.md) — internal protected frame structure, masking, and encryption layout.
+- [Transmission Handshake And Session ID](TRANSMISSION_PACK_SESSIONID.md) — carrier handshake, session ID, and control framing.
+- [VMUX Validation and Rollout Gate](VMUX_VALIDATION.md) — VMUX runtime contract and rollout evidence boundaries.
+- [Diagnostics Error System](DIAGNOSTICS_ERROR_SYSTEM.md) — diagnostic error catalog design and code semantics.
+- [Error Handling API](ERROR_HANDLING_API.md) — internal C++ error callback and last-error propagation surface.
+
 [简体中文](README_CN.md)

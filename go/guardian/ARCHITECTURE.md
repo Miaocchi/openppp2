@@ -6,7 +6,7 @@
 
 **Type:** Local process, profile, and binary supervisor
 
-**Last verified:** 2026-11-20 (Guardian source)
+**Last verified:** 2026-12-06 (Guardian source)
 
 ## What Guardian is—and is not
 
@@ -82,7 +82,9 @@ It consumes Guardian REST/SSE; it does not embed or start a Guardian daemon. Its
 | Instance manager | Child lifecycle, process-group stop, logs, events, health checks, and restart policy | `instance/` |
 | Profiles | Validation, persistence, backups, restore, and retention | `profile/` |
 | Binaries | Registration and host-dependent discovery/version detection | `binary/` |
+| Auth | JWT HS256 token generation/validation and in-memory token store | `auth/` |
 | API | Auth, REST handlers, SSE, static UI, and systemd entry points | `api/` |
+| Service integration | Linux systemd install/uninstall/status and non-Linux/Windows stubs | `service/` |
 | Web UI | Embedded Svelte/Vite operator client | `webui/` and `webui.go` |
 | TUI | Separate REST/SSE client | `cmd/tui/` |
 

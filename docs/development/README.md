@@ -1,7 +1,7 @@
 # Development
 > Status: Active
 > Type: Index
-> Last verified: 2026-10-07
+> Last verified: 2026-12-06
 >
 > **Purpose:** Start source-backed native development in this repository.
 > **Audience:** Contributors and maintainers.
@@ -17,7 +17,7 @@
 | Review the dated Boost audit | [Boost compatibility audit (Chinese)](BOOST_187_COMPATIBILITY.md) |
 | Follow repository conventions | [Code style](../governance/CODE_STYLE.md) · [Documentation style](../governance/DOCUMENTATION_STYLE.md) |
 | Build, preview, and publish the bilingual site | [Documentation site](DOCS_SITE.md) |
-| Review local policy implementation scope | [Local change scope](LOCAL_CHANGE_SCOPE_CN.md) |
+| Browse testing and acceptance reports | [Testing reports](../testing/README.md) · [Desktop GUI acceptance](../testing/DESKTOP_GUI.md) · [Multipath acceptance (Chinese)](../testing/MULTIPATH_ACCEPTANCE_CN.md) |
 | Review policy runtime evidence | [Linux live report (Chinese)](../testing/DNS_ROUTING_POLICY_LINUX_LIVE_CN.md) |
 | Review policy design and phase records | [Design index](../design/README.md) |
 
@@ -42,7 +42,7 @@ On Windows, root CMake requires an active vcpkg triplet and looks for Boost, Ope
 build_windows.bat Release x64
 ```
 
-Its parser currently accepts `x86` and `x64` target arguments. Although the usage text also mentions `arm64`, do not rely on that helper argument until its parser is fixed; Windows ARM64 is handled separately by CI. The helper writes to a configuration/architecture subdirectory under `bin`.
+Its parser accepts `Debug` or `Release` together with `x86`, `x64`, `arm64`, or `all` target arguments (defaulting to `Release all`), plus an optional `xtcp` argument. XTCP is enabled by default for `x64` (requiring `third-party\xtcp` prepared), while `x86` and `arm64` remain native/lwIP-only. The helper writes output to `bin\Debug` or `bin\Release`.
 
 Android and iOS have their own CMake projects that produce libraries rather than the root native `ppp` executable. Treat those as platform-specific surfaces, not as alternate invocations of the root target.
 
@@ -55,8 +55,8 @@ Android and iOS have their own CMake projects that produce libraries rather than
 
 ## CI facts
 
-The checked-in workflows cover native Linux, Windows, and macOS builds, plus separate Android and platform surfaces. The primary unit-test workflow runs standalone C++ checks, lifecycle sanitizers, Guardian/Go checks, Flutter tests, and iOS logic tests. It does not currently run the experimental Desktop Client's npm or Cargo checks.
+The checked-in workflows cover native Linux, Windows, and macOS builds, plus separate Android and platform surfaces. The primary unit-test workflow (`.github/workflows/test.yml`) runs standalone C++ checks, ThreadSanitizer, lifecycle sanitizers, P2P v2 isolated ASan/UBSan, Guardian/Go checks, Desktop Client frontend and Rust checks (`desktop-rust` on Ubuntu and Windows via `npm ci`, `npm test`, `npm run build`, and `cargo test --locked`), Flutter tests, and iOS logic tests.
 
 ## Current versus dated material
 
-The English/Chinese pages in this index are current paired documentation. [`BOOST_187_COMPATIBILITY.md`](BOOST_187_COMPATIBILITY.md) is intentionally Chinese-only and marked as a dated source audit requiring re-verification; it is not a stable support matrix.
+The English/Chinese pages in this index are current paired documentation. [`BOOST_187_COMPATIBILITY.md`](BOOST_187_COMPATIBILITY.md) is intentionally Chinese-only and marked as a dated source audit requiring re-verification; it is not a stable support matrix. [`LOCAL_CHANGE_SCOPE_CN.md`](LOCAL_CHANGE_SCOPE_CN.md) is a historical 2026-10-07 v2.1.7 preparation log and not current workspace state.

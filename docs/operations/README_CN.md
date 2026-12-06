@@ -2,7 +2,7 @@
 
 > Status: Active
 > Type: Index
-> Last verified: 2026-10-11
+> Last verified: 2026-12-06
 >
 > **用途：** 把 OPENPPP2 作为服务运行、排查问题和安全加固。
 > **读者：** 运维人员。
@@ -14,5 +14,6 @@
 | 把服务端或客户端作为服务运行（systemd、Guardian、Windows、launchd），升级与回滚 | [部署](DEPLOYMENT_CN.md) |
 | 查明为什么连不上或不走流量 | [运维与排障](OPERATIONS_CN.md) |
 | 保护密钥、管理面和订阅 | [安全](SECURITY_CN.md) |
+| 了解实验性多路径的部署边界、承载上限与回退要求（实验性，默认关闭） | [多路径部署、轮换与回退](MULTIPATH_ROLLOUT_CN.md) |
 
 功能配置见 [指南](../guides/README_CN.md)；字段的精确行为见 [配置文件参考](../reference/CONFIGURATION_CN.md)。

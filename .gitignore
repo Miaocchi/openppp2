@@ -104,7 +104,6 @@ build_*/
 builds/cmake-check/
 CLAUDE.md
 .claude/
-.gitnexusignore
 dist/
 stash-backups/
 

@@ -23,4 +23,3 @@ This directory preserves historical rationale, implementation plans, audits, and
 - [Archived status records](status/README.md): historical validation, defect, and execution records.
 
 Read each page's status and date before using it as historical evidence. If a current page and an archived page disagree, the current page and its cited source paths win.
-***

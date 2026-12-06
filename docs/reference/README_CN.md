@@ -34,4 +34,17 @@ OPENPPP2 使用 JSON 配置。第一次连接，从[快速开始](../getting-sta
 - [命令行参数](CLI_REFERENCE_CN.md)：启动方式、平台限制、哪些参数会覆盖 JSON。
 - [错误码](ERROR_CODES_CN.md)：查启动或连接时报告的错误。
 
+## 技术与协议参考
+
+面向维护者与集成方的源码级参考文档（仅在仓库内索引，不进入在线手册导航）：
+
+- [项目接口全景图](PROJECT_INTERFACE_MAP_CN.md)：全仓库可调用边界、稳定性标记与已知缺口清单。
+- [UI Runtime 契约](UI_RUNTIME_CONTRACT_CN.md)：跨 TUI、桌面端、Android 和 iOS 共享的 Runtime Snapshot JSON v1 契约。
+- [链路层协议](LINKLAYER_PROTOCOL_CN.md)：内部隧道链路层操作码与载荷布局。
+- [包格式](PACKET_FORMATS_CN.md)：内部保护帧结构、掩码与加密布局。
+- [传输握手与会话 ID](TRANSMISSION_PACK_SESSIONID_CN.md)：载体握手、会话 ID 与控制帧模型。
+- [VMUX 验证与发布门槛](VMUX_VALIDATION_CN.md)：VMUX 运行时契约与发布验收证据边界。
+- [诊断错误系统](DIAGNOSTICS_ERROR_SYSTEM_CN.md)：诊断错误码体系设计与语义。
+- [错误处理 API](ERROR_HANDLING_API_CN.md)：内部 C++ 错误回调与 last-error 传播接口。
+
 [English](README.md)

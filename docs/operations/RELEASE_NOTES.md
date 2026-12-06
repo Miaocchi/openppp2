@@ -1,21 +1,26 @@
-# OpenPPP2 v2.1.10.2
+# OpenPPP2 v2.1.10.2 / v2.1.10.3
 
 > Status: Release preparation
 > Type: Release notes
-> Last verified: 2026-11-22
+> Last verified: 2026-12-06
 > Parent index: [Operations](README.md) · Chinese: [发行说明](RELEASE_NOTES_CN.md)
 
-These notes describe the intended `v2.1.10.2` release from the current main
-revision. The GitHub release workflow remains the authority for the exact tag,
-required CI runs, packaged assets, checksums, and publication status.
+These notes cover the `v2.1.10.2` baseline (`CMakeLists.txt` and `ppp/stdafx.h` currently report `2.1.10.2`), the `v2.1.10.3` tag (`cc1252eb`), and subsequent changes merged on `main`. The GitHub release workflow (`.github/workflows/release.yml`) and GitHub Releases remain the authority for exact published tags, required CI runs, packaged assets, checksums, and publication status—do not assume unpublished release assets exist for un-tagged `main` commits.
 
 ## Patch update
 
-- Fix the merged VMUX receive-semantics regression test so the release test target compiles.
-
+- `v2.1.10.3` (`cc1252eb`): use portable endpoint formatting for the VMUX pacing oracle so non-stream endpoint diagnostics build cleanly across platforms.
+- `v2.1.10.2` (`0b27cc5d`): fix the merged VMUX receive-semantics regression test so the release test target compiles.
 - Harden multipath path selection, reliability ACK/retransmission bookkeeping, frame admission, pacing state, and transport write accounting.
 - Add focused scheduler, retransmission, receive-semantics, pacing, SIMD-tail, and integration telemetry regression coverage.
 - The isolated three-path bidirectional laboratory run reached about 89.4% aggregate application utilization. Multipath remains disabled by default, and the 95% sustained acceptance target is still open.
+
+### Subsequent mainline updates (after `v2.1.10.3`)
+
+- **Multipath URL endpoint shorthand (`PR #161`):** `client.multipath.paths[]` supports `url` shorthand (for example `wss://vpn.example.com[203.0.113.10]:443/tun`) in the kernel configuration parser, desktop client config helper/UI, and configuration tests.
+- **Multipath 0-RTT and carrier recovery (`PR #163`):** reduce multipath carrier admission round trips and shorten carrier recovery and resume paths across client/server session, dialer, wire protocol, and transmission tests.
+- **Multipath secure record buffers (`PR #164`):** avoid temporary secure record buffer allocations on the Noise/AEAD multipath channel path.
+
 ## Highlights
 
 ### Multipath transport remains experimental

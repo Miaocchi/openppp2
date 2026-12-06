@@ -24,7 +24,10 @@ NAT. It repeats each path as a best-single baseline and then runs
 multipath trials in the same isolated topology. On a fresh multipath session,
 the first authenticated record must be CreateRequest, not a recovery query.
 The inner session handshake uses the committed multipath binding, without a
-second plain transport-auth INFO exchange. Both peers must report VMUX link
+second plain transport-auth INFO exchange (on resumed carriers where
+`FastResume` / `FastResumeHandshake` is negotiated, single-round-trip
+resumption can fold the primary carrier's inner handshake into admission, and
+upgraded carriers can negotiate binary outer framing during admission). Both peers must report VMUX link
 open before the application transfer. The business target is a server address
 without a client route, not one of the routable carrier endpoints. Each trial
 times the exact-byte echo and fresh-connection latency probes. Outside that
@@ -140,8 +143,6 @@ workload. Use `--pool-metrics` in all trials to capture pool decisions and
 retransmission counters in the PPP logs. Use a separate output directory for
 each trial.
 
-#### Three independent paths
-
 #### TCP intent acceptance
 
 `intent-50-80-155` creates three independent paths at 50 Mbit/s and 50 ms
@@ -213,6 +214,8 @@ also records server-side VMUX deliveries and origin request timestamps
 to locate delay within an exchange. The suite returns a
 failure status when any profile fails and lists all results in
 `intent-strict-summary.json`.
+
+#### Three independent paths
 
 `independent-90-125-180-stable` shapes three paths to 100, 200, and 300 Mbit/s
 at 90, 125, and 180 ms RTT. `independent-90-125-180` adds 25 ms of configured
@@ -378,7 +381,8 @@ unchanged. The resolved value is recorded as `socket_metrics` in
 #### Per-path window alignment
 
 `path-telemetry.ndjson` keeps its existing top-level fields and additionally
-aligns the diagnostic stages for each `path` in each six-second wire window.
+aligns the diagnostic stages for each `path` in each configured wire window
+(`--wire-interval`, 1..6 seconds, default 6).
 The added object is additive, so older consumers and older result directories
 remain readable:
 
@@ -731,7 +735,7 @@ promise simple capacity addition. The raw result and invocation metadata are
 retained in the output directory for review. Baseline runs must use the same
 host, payload, and impairment profile.
 
-`python3 run.py infrastructure-check` checks only the fixture's namespace,
+`sudo python3 tests/integration/multipath/run.py infrastructure-check` checks only the fixture's namespace,
 addressing, routes, qdiscs, connectivity, and cleanup mechanics. Its output
 explicitly says it is not production acceptance. It must never be used as
 evidence that PPP multi-path works.

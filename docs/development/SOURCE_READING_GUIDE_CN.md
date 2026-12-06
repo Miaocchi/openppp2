@@ -1,7 +1,7 @@
 # 源码阅读指南
 > Status: Active
 > Type: Development guide
-> Last verified: 2026-07-22
+> Last verified: 2026-12-06
 >
 > **用途：**在依赖设计摘要前，先沿当前原生应用路径阅读源码。
 > **适用对象：**新贡献者和审阅者。
@@ -17,7 +17,7 @@
 
 按以下顺序阅读：
 
-1. `main.cpp` 调用 `ppp::facade::RunApplication(argc, argv)`。
+1. `main.cpp` 在调用 `ppp::facade::RunApplication(argc, argv)` 之前先执行引导前分发（`ppp::app::client::NetworkRecoveryJournal::IsRecoveryCommand` / `RunRecoveryCommand` 处理网络恢复命令，`ppp::app::ApplicationPolicyCommand::Dispatch` 处理 `ppp policy` 子命令）。
 2. `ppp/facade/ApplicationBootstrap.cpp` 获取 `PppApplication`、调用 `Run`，并在非零结果时输出诊断三元组。
 3. `ppp/app/PppApplication.cpp` 初始化全局状态、准备参数/配置，并把已准备的应用交给 `Executors::Run`。
 4. `ppp/threading/Executors.cpp` 附加默认 `io_context`、投递入口回调、运行循环，并在退出时解除附加。
@@ -42,7 +42,8 @@
 1. `ppp/app/ApplicationClientBootstrap.cpp` — 在 proxy stub 和平台 TAP 配置之间选择，并启动 client 运行时。
 2. `ppp/app/client/VEthernetNetworkSwitcher.*` — client 级编排。
 3. `ppp/app/client/VEthernetExchanger.*` — 连接和虚拟网络状态。
-4. `ppp/app/client/route/` 与 `ppp/app/client/dns/` — 平台路由/DNS 协调。
+4. `ppp/app/client/route/`、`ppp/app/client/dns/` 与 `ppp/app/client/policy/` — 平台路由/DNS 协调以及 Policy v2 加载/编译/运行时快照（`ppp/app/ApplicationPolicyCommand.*` 提供 CLI 子命令）。
+5. `ppp/app/client/xtcp/` — 客户端 XTCP 运行时集成（`XtcpRuntime.*`、`XtcpNdiBackend.*`、`XtcpPoolLease.*` 及分片/上行预算策略）。
 
 将[客户端架构](../architecture/CLIENT_ARCHITECTURE_CN.md)和[路由与 DNS](../guides/ROUTING_AND_DNS_CN.md)作为辅助地图。
 
@@ -58,7 +59,7 @@
 ## 4. 跟踪字节和协议行为
 
 1. `ppp/transmissions/ITransmission.*` — 面向传输的生命周期和帧处理基础。
-2. `ppp/transmissions/ITcpipTransmission.*` 与 `ppp/transmissions/IWebsocketTransmission.*` — TCP/WebSocket 实现。
+2. `ppp/transmissions/ITcpipTransmission.*`、`ppp/transmissions/IWebsocketTransmission.*` 与 `ppp/transmissions/MultipathTransmission.*` — TCP/WebSocket 载体以及认证多路径记录成帧（`ppp/app/multipath/` 保存多路径会话、加入、路径控制、拨号和调度状态）。
 3. `ppp/app/protocol/` — 虚拟以太网信息和链路层消息。
 4. `ppp/app/protocol/VirtualEthernetLinklayer.h` — packet action 定义。
 5. `ppp/diagnostics/ErrorCodes.def` 和 `ppp/diagnostics/Error.*` — 错误和格式化诊断输出。
@@ -70,7 +71,11 @@
 | 界面 | 起读位置 |
 |---|---|
 | 终端 UI | `ppp/app/ConsoleUI.cpp`、`ppp/app/tui/TuiRuntimeAdapter.h` |
-| MUX | `ppp/app/mux/` |
+| MUX | `ppp/app/mux/`（`vmux_net.*`、`TcpIntentClassifier.*`、`MuxRetransmitBuffer.h`、`MuxFlowReorderBuffer.h`） |
+| Multipath 多路径 | `ppp/app/multipath/` 与 `ppp/transmissions/MultipathTransmission.*` |
+| Policy v2 策略 | `ppp/app/client/policy/` 与 `ppp/app/ApplicationPolicyCommand.*` |
+| XTCP 桥接 | `ppp/app/client/xtcp/` |
+| 可选 `corocc` 协程后端 | `ppp/coroutines/`（`ContextBackend.h`、`YieldContext.*`、`backend/CoroccBackend.h`、`backend/BoostFcontextBackend.h`） |
 | P2P | `ppp/p2p/` 和 `ppp/app/P2PCandidateAdapter.*` |
 | Desktop Client | `desktop/client/` 及其 `src-tauri/` 壳 |
 | Android 原生桥接 | `android/` 和 `android/CMakeLists.txt` |

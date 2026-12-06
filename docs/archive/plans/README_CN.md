@@ -38,4 +38,3 @@
 - [Android 依赖分层升级](android-dependency-upgrade-plan-cn.md)
 
 计划中的实现状态可能已被源码依据的页面取代。不要仅凭归档计划推断发布状态、支持保证或待办事项。
-***

@@ -2,7 +2,7 @@
 
 > Status: Active
 > Type: Guide
-> Last verified: 2026-10-11（对照当前源码与 `.github/workflows/release.yml` 发行包清单）
+> Last verified: 2026-12-06（对照当前源码与 `.github/workflows/release.yml` 发行包清单）
 >
 > **用途：** 从下载到跑通隧道，再到常见场景的运行手册。
 > **读者：** 部署和使用 OPENPPP2 的用户。
@@ -26,18 +26,20 @@ OPENPPP2 是一个单文件、跨平台的虚拟网络程序 `ppp`。同一个�
 
 ## 2. 选择安装包
 
-发行页每个版本提供以下二进制包（解压后得到 `ppp` 或 `ppp.exe`）：
+发行页每个版本提供以下构建包（核心 `ppp` 包解压后得到 `ppp` 或 `ppp.exe`）：
 
 | 平台 | 包名 | 说明 |
 |---|---|---|
 | Linux x86_64 | `openppp2-linux-amd64.zip` | 通用兼容档位，不启用可选内核或 CPU 特性 |
 | | `openppp2-linux-amd64-modern.zip` | 要求 Linux 5.10+、BPF/TC 权限和现代 x86 SIMD CPU |
 | | `openppp2-linux-amd64-simd.zip` | 仅启用 SIMD 的特性变体 |
-| | `…-io-uring…`、`…-tc…` 组合 | 显式 io_uring / SYSNAT 构建变体 |
+| | `openppp2-linux-amd64-{io-uring,tc,tc-io-uring,tc-simd,io-uring-simd,tc-io-uring-simd}.zip` | 显式 io_uring / SYSNAT / SIMD 构建变体 |
 | | `openppp2-linux-amd64-debian10.zip` | 面向较旧的 glibc |
+| Linux 其他架构 | `openppp2-linux-{aarch64,armv7l,riscv64,ppc64el,s390x,mipsel}-cross.zip` | 通用兼容档位的跨架构构建包 |
 | Windows | `openppp2-windows-x64-Release.zip`、`openppp2-windows-ARM64-Release.zip` | |
 | macOS | `openppp2-darwin-arm64.zip`、`openppp2-darwin-x86_64.zip` | |
-| Android | `openppp2-android-{arm64-v8a,armeabi-v7a,x86,x86_64}.zip` | 原生库，供 App 集成 |
+| Android | `app-release.apk`、`openppp2-android-{arm64-v8a,armeabi-v7a,x86,x86_64}.zip` | 可直接安装的 APK，以及供 App 集成的原生库 |
+| Guardian | `guardian-linux-{amd64,arm64}.tar.gz`、`guardian-darwin-{amd64,arm64}.tar.gz`、`guardian-windows-amd64.zip` | 本机守护进程与管理界面 |
 
 文件名带 `-asan` 的是调试构建，不要用于生产。自行编译见 [开发](../development/README_CN.md)。
 
@@ -61,7 +63,7 @@ OPENPPP2 是一个单文件、跨平台的虚拟网络程序 `ppp`。同一个�
 
    ```bash
    mkdir -p /opt/openppp2 && cd /opt/openppp2
-   unzip openppp2-linux-amd64-modern.zip
+   unzip openppp2-linux-amd64.zip
    chmod +x ppp
    ```
 
@@ -112,7 +114,7 @@ OPENPPP2 是一个单文件、跨平台的虚拟网络程序 `ppp`。同一个�
 }
 ```
 
-`dns-rules.txt` 示例（格式见 [配置参考 · DNS 规则](../reference/CONFIGURATION_CN.md)）：
+`dns-rules.txt` 示例（格式见 [配置参考 · DNS 规则](../reference/configuration/routing_CN.md)）：
 
 ```text
 cn/doh.pub
@@ -125,10 +127,10 @@ google.com/cloudflare/tun
 ### 5.3 只要本地代理
 
 ```bash
-./ppp --mode=proxy --config=./client.json
+./ppp --mode=proxy --proxy-subnet=no --config=./client.json
 ```
 
-在 `127.0.0.1:8080`（HTTP）和 `127.0.0.1:1080`（SOCKS5）监听，把浏览器或应用的代理指向这里即可。端口可用 `--proxy-http-port` / `--proxy-socks-port` 修改。详见 [代理模式](../guides/PROXY_MODE_CN.md)。
+在 `127.0.0.1:8080`（HTTP）和 `127.0.0.1:1080`（SOCKS5）监听，把浏览器或应用的代理指向这里即可。只需本机代理时可加上 `--proxy-subnet=no` 跳过加入虚拟子网。端口可用 `--proxy-http-port` / `--proxy-socks-port` 修改。详见 [代理模式](../guides/PROXY_MODE_CN.md)。
 
 ### 5.4 放在 Nginx 后面（WebSocket）
 
@@ -195,7 +197,7 @@ location /tun {
 sudo ./ppp --mode=client --config=./client.json --tun-mux=4
 ```
 
-`--tun-mux` 指定并行连接数；调度方式由 `mux.mode`（`compat` / `flow` / `balance`）决定，见 [配置参考 · mux](../reference/CONFIGURATION_CN.md)。
+`--tun-mux` 指定并行连接数；调度方式由 `mux.mode`（`compat` / `flow` / `balance`）决定，见 [配置参考 · mux](../reference/configuration/mux_CN.md)。如需跨多个服务端入口的多路径传输（实验性功能，默认关闭），见 [`client.multipath`](../reference/configuration/client_CN.md#multipath) 与[多路径部署边界](../operations/MULTIPATH_ROLLOUT_CN.md)。
 
 ## 6. 作为局域网网关
 

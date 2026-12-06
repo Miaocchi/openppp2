@@ -2,7 +2,7 @@
 
 > Status: Active
 > Type: Guide
-> Last verified: 2026-10-11 (against current source and the `.github/workflows/release.yml` package manifest)
+> Last verified: 2026-12-06 (against current source and the `.github/workflows/release.yml` package manifest)
 >
 > **Purpose:** From download to a working tunnel, then common scenarios.
 > **Audience:** Users deploying and running OPENPPP2.
@@ -26,18 +26,20 @@ OPENPPP2 is a single-file, cross-platform virtual network program, `ppp`. The sa
 
 ## 2. Choose a package
 
-Each release provides these binary packages (they unpack to `ppp` or `ppp.exe`):
+Each release provides these binary packages (core `ppp` packages unpack to `ppp` or `ppp.exe`):
 
 | Platform | Package | Notes |
 |---|---|---|
 | Linux x86_64 | `openppp2-linux-amd64.zip` | Generic compatibility profile; no optional kernel or CPU features |
 | | `openppp2-linux-amd64-modern.zip` | Linux 5.10+, BPF/TC permissions, and modern x86 SIMD CPU required |
 | | `openppp2-linux-amd64-simd.zip` | SIMD-only feature variant |
-| | `…-io-uring…`, `…-tc…` combinations | Explicit io_uring / SYSNAT build variants |
+| | `openppp2-linux-amd64-{io-uring,tc,tc-io-uring,tc-simd,io-uring-simd,tc-io-uring-simd}.zip` | Explicit io_uring / SYSNAT / SIMD build variants |
 | | `openppp2-linux-amd64-debian10.zip` | For older glibc |
+| Linux cross-arch | `openppp2-linux-{aarch64,armv7l,riscv64,ppc64el,s390x,mipsel}-cross.zip` | Compatibility profile cross-architecture archives |
 | Windows | `openppp2-windows-x64-Release.zip`, `openppp2-windows-ARM64-Release.zip` | |
 | macOS | `openppp2-darwin-arm64.zip`, `openppp2-darwin-x86_64.zip` | |
-| Android | `openppp2-android-{arm64-v8a,armeabi-v7a,x86,x86_64}.zip` | Native libraries for app integration |
+| Android | `app-release.apk`, `openppp2-android-{arm64-v8a,armeabi-v7a,x86,x86_64}.zip` | Release APK and native libraries for app integration |
+| Guardian | `guardian-linux-{amd64,arm64}.tar.gz`, `guardian-darwin-{amd64,arm64}.tar.gz`, `guardian-windows-amd64.zip` | Local supervisor daemon and management UI |
 
 Packages with `-asan` are debug builds; do not use them in production. To build yourself, see [Development](../development/README.md).
 
@@ -61,7 +63,7 @@ Stop a client with `Ctrl+C`, `openppp2 exit`, or the service manager's normal st
 
    ```bash
    mkdir -p /opt/openppp2 && cd /opt/openppp2
-   unzip openppp2-linux-amd64-modern.zip
+   unzip openppp2-linux-amd64.zip
    chmod +x ppp
    ```
 
@@ -112,7 +114,7 @@ Add to the client configuration:
 }
 ```
 
-Sample `dns-rules.txt` (format in [Configuration · DNS rules](../reference/CONFIGURATION.md)):
+Sample `dns-rules.txt` (format in [Configuration · DNS rules](../reference/configuration/routing.md)):
 
 ```text
 cn/doh.pub
@@ -125,10 +127,10 @@ Add `--virr=ip.txt/CN` at startup to refresh the list automatically. With `clien
 ### 5.3 Local proxy only
 
 ```bash
-./ppp --mode=proxy --config=./client.json
+./ppp --mode=proxy --proxy-subnet=no --config=./client.json
 ```
 
-Listens on `127.0.0.1:8080` (HTTP) and `127.0.0.1:1080` (SOCKS5); point your browser or application there. Change ports with `--proxy-http-port` / `--proxy-socks-port`. See [Proxy mode](../guides/PROXY_MODE.md).
+Listens on `127.0.0.1:8080` (HTTP) and `127.0.0.1:1080` (SOCKS5); point your browser or application there. `--proxy-subnet=no` skips joining the virtual subnet when only local HTTP/SOCKS5 proxies are needed. Change ports with `--proxy-http-port` / `--proxy-socks-port`. See [Proxy mode](../guides/PROXY_MODE.md).
 
 ### 5.4 Behind Nginx (WebSocket)
 
@@ -195,7 +197,7 @@ The backend authenticates and accounts sessions; see [Management backend](../gui
 sudo ./ppp --mode=client --config=./client.json --tun-mux=4
 ```
 
-`--tun-mux` sets the parallel connection count; scheduling comes from `mux.mode` (`compat` / `flow` / `balance`); see [Configuration · mux](../reference/CONFIGURATION.md).
+`--tun-mux` sets the parallel connection count; scheduling comes from `mux.mode` (`compat` / `flow` / `balance`); see [Configuration · mux](../reference/configuration/mux.md). For multi-entry multipath transport (experimental, disabled by default), see [`client.multipath`](../reference/configuration/client.md#multipath) and the [multipath rollout boundary (Chinese)](../operations/MULTIPATH_ROLLOUT_CN.md).
 
 ## 6. Acting as a LAN gateway
 

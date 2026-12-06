@@ -6,10 +6,10 @@
 
 **Type:** Flutter、Android VPN 与 JNI 的平台客户端
 
-**Last verified:** 2026-07-22
+**Last verified:** 2026-12-06
 
 本目录包含随本 OpenPPP2 树提供的 Android 客户端。它是由 Flutter UI、Android `VpnService` 和打包的原生 `libopenppp2.so` 组成的应用，不是独立 SDK，也不替代原生命令行运行时。
->
+
 > **适用对象：**在可替换设备上测试客户端的 Flutter/Android 开发者、JNI/原生维护者和评估人员。
 > **支持状态：**实验性平台客户端；仓库内置原生库目前仅有 arm64-v8a，不承诺通用设备或发布支持。
 > **构建/运行边界：**本目录构建 Flutter 应用、Android `VpnService` 和围绕 `libopenppp2.so` 的 JNI 桥；构建成功不等于 VPN 会话可用，也不替代原生命令行运行时。
@@ -60,7 +60,7 @@ flutter run
 
 ### 重建原生库（维护者）
 
-`CMakeLists.txt` 从共享 C/C++ 运行时构建 `libopenppp2.so`，输出到 `bin/android/<ABI>/`。`build.sh` 支持 `x86`、`x64`、`arm`、`arm64` 和 `all`，需要 Android NDK 以及 ABI 匹配的预编译 Boost、OpenSSL 库。
+`CMakeLists.txt` 从共享 C/C++ 运行时构建 `libopenppp2.so`，输出到 `bin/android/<ABI>/`。`build.sh` 支持 `x86`、`x64`、`arm`、`arm64` 和 `all`，需要 Android NDK 以及 ABI 匹配的预编译 Boost、OpenSSL 库。`build.sh` 默认设置 `PPP_ENABLE_XTCP=ON`，并在配置 CMake 前调用 `../tools/prepare_xtcp.sh`（可传 `PPP_ENABLE_XTCP=OFF` 切回兼容模式）；而直接调用 `android/CMakeLists.txt` 时 `ENABLE_XTCP` 默认为 `OFF`，需要预先准备好 `third-party/xtcp` 并显式传入 `-DENABLE_XTCP=ON`。此外，`android/CMakeLists.txt` 还支持可选的 `ENABLE_COROCC` 后端选项（默认 `OFF`）。
 
 下面是与机器路径无关的 arm64 模板：
 

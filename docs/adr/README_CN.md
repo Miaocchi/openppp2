@@ -20,4 +20,3 @@ ADR 记录持久选择、备选方案、兼容性约束和后果。它们是决�
 - [ADR 0003：可选 corocc L0 协程后端](0003-corocc-coroutine-backend_CN.md) · [English](0003-corocc-coroutine-backend.md) — Experimental
 
 每篇 ADR 的状态决定其约束强度。Accepted 决策约束后续改动；Experimental 决策在被替代或接受前仍必须显式 opt-in。
-***

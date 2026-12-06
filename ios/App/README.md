@@ -6,7 +6,7 @@
 
 **Type:** iOS host application and Network Extension integration guide
 
-**Last verified:** 2026-07-22
+**Last verified:** 2026-12-06
 
 `App/` contains the Xcode project for the OpenPPP2 host application and its Packet Tunnel Extension. It is part of this repository's iOS surface; it is not a standalone mobile project or a public framework example.
 
@@ -79,7 +79,7 @@ CONFIGURATION=Release \
 
 The script enables automatic Xcode provisioning updates and writes `bin/ipa/OpenPPP2-iphoneos-signed.ipa` after a successful build. The selected profile must authorize both the host app and its Packet Tunnel Extension, including the required Network Extension/App Group capabilities. An app can install while its tunnel still fails to start if the extension entitlement/provisioning is wrong.
 
-`../sign-and-package-ipa.sh` is for signing an already built `.app` bundle. It still needs valid signing inputs and signs embedded extensions/frameworks; it is not a substitute for configuring the Xcode targets correctly.
+`../sign-device-app.sh` signs an existing `.app` bundle (including embedded `.dylib` / `.debug.dylib`, frameworks, and the packet tunnel `.appex`) for ad-hoc device install, and `../sign-and-package-ipa.sh` signs and packages an already built `.app` bundle into an IPA. Both still require valid signing inputs and entitlements; neither is a substitute for configuring the Xcode targets correctly.
 
 ## Tunnel startup boundary
 
@@ -99,8 +99,9 @@ The provider disables iOS proxy settings itself; it does not expose the native b
 `Package.swift` defines a small Swift Package test target for selected host-app logic files. It does not build the full app or extension, but it is useful for the listed model/runtime/profile tests:
 
 ```sh
-cd ios/App
-swift test
+./ios/App/run-tests.sh
+# or directly:
+cd ios/App && swift test
 ```
 
 Run full Xcode/device validation after changing entitlements, packet flow, native bridge code, provider configuration, or app-group state.

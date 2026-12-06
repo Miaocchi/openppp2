@@ -1,7 +1,7 @@
 # Source Reading Guide
 > Status: Active
 > Type: Development guide
-> Last verified: 2026-07-22
+> Last verified: 2026-12-06
 >
 > **Purpose:** Follow the current native application path before relying on design summaries.
 > **Audience:** New contributors and reviewers.
@@ -17,7 +17,7 @@ After this path, you should be able to explain how the process loads configurati
 
 Read these files in order:
 
-1. `main.cpp` calls `ppp::facade::RunApplication(argc, argv)`.
+1. `main.cpp` handles pre-bootstrap dispatches (`ppp::app::client::NetworkRecoveryJournal::IsRecoveryCommand` / `RunRecoveryCommand` for network recovery and `ppp::app::ApplicationPolicyCommand::Dispatch` for `ppp policy` subcommands) before calling `ppp::facade::RunApplication(argc, argv)`.
 2. `ppp/facade/ApplicationBootstrap.cpp` obtains `PppApplication`, calls `Run`, and prints a diagnostic triplet for a nonzero result.
 3. `ppp/app/PppApplication.cpp` initializes globals, prepares arguments/configuration, and passes the prepared application into `Executors::Run`.
 4. `ppp/threading/Executors.cpp` attaches the default `io_context`, posts the entry callback, runs the loop, and detaches it on exit.
@@ -42,7 +42,8 @@ The architectural overview is a map, not a substitute for this sequence: [Startu
 1. `ppp/app/ApplicationClientBootstrap.cpp` — choose proxy stub versus platform TAP setup and start the client runtime.
 2. `ppp/app/client/VEthernetNetworkSwitcher.*` — client-level orchestration.
 3. `ppp/app/client/VEthernetExchanger.*` — connection and virtual-network state.
-4. `ppp/app/client/route/` and `ppp/app/client/dns/` — platform route/DNS coordination.
+4. `ppp/app/client/route/`, `ppp/app/client/dns/`, and `ppp/app/client/policy/` — platform route/DNS coordination and Policy v2 loading/compilation/runtime snapshots (`ppp/app/ApplicationPolicyCommand.*` provides the CLI subcommands).
+5. `ppp/app/client/xtcp/` — client XTCP runtime integration (`XtcpRuntime.*`, `XtcpNdiBackend.*`, `XtcpPoolLease.*`, and shard/upload policies).
 
 Use [Client architecture](../architecture/CLIENT_ARCHITECTURE.md) and [Routing and DNS](../guides/ROUTING_AND_DNS.md) as supporting maps.
 
@@ -58,7 +59,7 @@ Use [Server architecture](../architecture/SERVER_ARCHITECTURE.md) for the broade
 ## 4. Trace bytes and protocol behavior
 
 1. `ppp/transmissions/ITransmission.*` — transport-facing lifecycle and framing base.
-2. `ppp/transmissions/ITcpipTransmission.*` and `ppp/transmissions/IWebsocketTransmission.*` — TCP/WebSocket implementations.
+2. `ppp/transmissions/ITcpipTransmission.*`, `ppp/transmissions/IWebsocketTransmission.*`, and `ppp/transmissions/MultipathTransmission.*` — TCP/WebSocket carriers and authenticated multipath record framing (`ppp/app/multipath/` holds multipath session, join, path control, dialer, and scheduler state).
 3. `ppp/app/protocol/` — virtual Ethernet information and link-layer messages.
 4. `ppp/app/protocol/VirtualEthernetLinklayer.h` — packet action definitions.
 5. `ppp/diagnostics/ErrorCodes.def` and `ppp/diagnostics/Error.*` — errors and formatted diagnostic output.
@@ -70,7 +71,11 @@ Supporting documents: [Transmission](../architecture/TRANSMISSION.md), [Link-lay
 | Surface | Start reading here |
 |---|---|
 | Terminal UI | `ppp/app/ConsoleUI.cpp`, `ppp/app/tui/TuiRuntimeAdapter.h` |
-| MUX | `ppp/app/mux/` |
+| MUX | `ppp/app/mux/` (`vmux_net.*`, `TcpIntentClassifier.*`, `MuxRetransmitBuffer.h`, `MuxFlowReorderBuffer.h`) |
+| Multipath | `ppp/app/multipath/` and `ppp/transmissions/MultipathTransmission.*` |
+| Policy v2 | `ppp/app/client/policy/` and `ppp/app/ApplicationPolicyCommand.*` |
+| XTCP bridge | `ppp/app/client/xtcp/` |
+| Optional `corocc` backend | `ppp/coroutines/` (`ContextBackend.h`, `YieldContext.*`, `backend/CoroccBackend.h`, `backend/BoostFcontextBackend.h`) |
 | P2P | `ppp/p2p/` and `ppp/app/P2PCandidateAdapter.*` |
 | Desktop Client | `desktop/client/` and its `src-tauri/` shell |
 | Android native bridge | `android/` and `android/CMakeLists.txt` |

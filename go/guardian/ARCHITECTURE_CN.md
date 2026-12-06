@@ -6,7 +6,7 @@
 
 **Type:** 本机进程、profile 和二进制监督器
 
-**Last verified:** 2026-11-20（Guardian 源码）
+**Last verified:** 2026-12-06（Guardian 源码）
 
 ## Guardian 是什么，不是什么
 
@@ -82,7 +82,9 @@ guardian-tui -api http://127.0.0.1:18080 -token <token-from-login>
 | 实例管理器 | 子进程生命周期、进程组停止、日志、事件、健康检查和重启策略 | `instance/` |
 | Profile | 校验、持久化、备份、恢复和保留 | `profile/` |
 | 二进制 | 登记以及依赖主机的发现/版本检测 | `binary/` |
+| 认证 | JWT HS256 令牌签发/校验与内存令牌存储 | `auth/` |
 | API | 认证、REST 处理器、SSE、静态 UI 和 systemd 入口 | `api/` |
+| 服务集成 | Linux systemd 安装/卸载/状态查询及非 Linux/Windows 桩实现 | `service/` |
 | Web UI | 嵌入式 Svelte/Vite 运维客户端 | `webui/`、`webui.go` |
 | TUI | 独立 REST/SSE 客户端 | `cmd/tui/` |
 

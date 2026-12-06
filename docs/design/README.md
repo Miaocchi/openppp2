@@ -54,4 +54,3 @@ This index contains design-bound evidence: proposals, implementation notes, meas
 - [Connected-client UI mockup](mockups/client-connected.html)
 
 The status block in each page is authoritative for that page. When a design becomes a supported, source-backed contract, link users to its page under Architecture, Reference, Guides, Operations, or Testing rather than relying on this index.
-*** End
