@@ -110,3 +110,40 @@ P1 DL 30 s：writev 平均 19.55 段 / 28 KB，最大 32 段 / 46 KB（即默认
 - DL 热路径是否经过 `TxBatch`（决定方案 A 可行性）。
 - 固定开销占比与 Amdahl 假设，需用 `perf` 对比 `tun_get_user` 与 `sock_def_readable` 的按调用/按字节成本。
 - 接收端对“丢失中间 PSH”的行为，仅在 Linux 对端验证。
+
+## 8. 第 0 步结果（2026-11-02，部分完成）
+
+**状态：问题 (a) 已由代码回答；问题 (b) 的 32 与 48 对比未能测量。**
+
+### 8.1 (a) DL 热路径是否经过 `TxBatch`：是
+
+依据 xtcp 固定提交 `c9dd5601` 的 `src/core/stack.cpp` 与 `XtcpNdiBackend.cpp`：
+- `OPENPPP2_XTCP_NDI_TSO_TX` 默认关闭，后端不声明 `kCapTsoTx`；§2.4.7 的 stats 也显示 `ndi_gso_enabled=false`，
+  且 `output_packets`（约 485 万）按 MSS 大小，与 TUN 逻辑段数（约 461 万）同量级。
+- 没有 `kCapTsoTx` 时跳过 TSO 直通（唯一通向 `EmitOrRetry -> backend_->Tx` 的路径），走软件 GSO 分支：
+  `GsoSegment` 把一个超级段拆成 MSS 包，放入 `kTxBatchMax=64` 的栈数组，每个超级段调用一次 `backend_->TxBatch`；
+  `XtcpNdiBackend::TxBatch` 内部循环调用 `Tx`。tx qdisc 的 `DrainTxQdisc` 也用 `TxBatch`，但 openppp2 不挂载 qdisc。
+- 因此以 PSH 结尾的一个突发约等于一次 `TxBatch`（平均约 19.5 段）。方案 A 的批末钩子可行，
+  但一个批只含一个超级段，**方案 A 单独使用预计几乎不减少 writev 次数（约 0%）**；要合并必须跨批保留 PSH（方案 B/C）。
+- 现有计数器无法直接证实：`tx_calls`、`batch_calls`、`batch_avg/max` 只在 XTCP perf-json 输出（`perf_json_enabled_`）中，
+  不在 stats-json 的 `tap_linux`。无需新增计数器；若要实证，单独跑一次非基准的 perf-json 运行读取 `ndi.batch_avg` 即可。
+
+### 8.2 (b) SEGMENTS=48 与默认 32 的基线：未测量
+
+| 配置 | P1 DL | P16 DL | writev 次数 / 平均段数 / Cap 与 PSH 占比 |
+|---|---|---|---|
+| SEGMENTS=32 | 未测 | 未测 | 未测 |
+| SEGMENTS=48 | 未测 | 未测 | 未测 |
+
+阻塞原因（实验机 10.1.0.36，目录 `/home/ppp-m2/psh0-11020012`）：
+1. `/run/netns` 不存在，`tools/run_m3_isolated.sh` 要求 `/etc/netns` 与 `/run/netns` 都存在并直接退出；
+   创建该目录属于宿主机改动，超出授权，未执行。首个单元 `p1-r1-0-seg32` 在流量前失败，netns 无残留。
+2. 构建报告 335/335、退出码 0，但 `source/bin/ppp` 与 `bin/main` 为 0 字节（`libopenppp2_lib.a` 为 96 MB），原因未查，需要重链接。
+
+未使用任何本机编译；未修改产品代码。
+
+### 8.3 对下一步的决定（暂定，仅基于代码）
+
+- 放弃单独的方案 A；直接做方案 C（含方案 B 的头部 PSH 修正），默认关闭。
+- 是否把 `SEGMENTS=48` 作为零代码对照仍需实测；在 (b) 补测前不得据此声称收益。
+- 补测条件：宿主机存在 `/run/netns`，且重新链接得到有效二进制；复用 `campaign.py`（P1、P16，ABBA×2，30 s）。
