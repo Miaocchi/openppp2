@@ -167,16 +167,8 @@ if (sectionKey.size()) {
                 return NULLPTR;
             }
 
-            if (Dictionary::ContainsKey(sections_, section)) {
-                return NULLPTR;
-            }
-
-            SectionTable::iterator indexer;
-            if (!Dictionary::TryAdd(sections_, section, Ini::Section(section), indexer)) {
-                return NULLPTR;
-            }
-
-            return addressof(indexer->second);
+            auto inserted = sections_.try_emplace(section, section);
+            return inserted.second ? addressof(inserted.first->second) : NULLPTR;
         }
 
         /** @brief Removes a section by name. */

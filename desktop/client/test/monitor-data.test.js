@@ -173,6 +173,23 @@ test('buildSparklinePath is finite and stable for empty, constant, and varying i
   assert.equal(single.linePath, 'M 0.00 17.00')
 })
 
+test('buildSparklinePath shares a zero-based axis for throughput directions', () => {
+  const low = buildSparklinePath([1, 2], 720, 210, 10)
+  const high = buildSparklinePath([0, 10], 720, 210, 10)
+  assert.match(low.linePath, /^M 0\.00 188\.20/)
+  assert.match(low.linePath, /720\.00 167\.40$/)
+  assert.match(high.linePath, /^M 0\.00 209\.00/)
+  assert.match(high.linePath, /720\.00 1\.00$/)
+  assert.equal(low.areaPath, low.linePath + ' L 720.00 209 L 0.00 209 Z')
+  assert.equal(high.areaPath, high.linePath + ' L 720.00 209 L 0.00 209 Z')
+})
+
+test('buildSparklinePath fixed axis handles empty, zero, and constant series', () => {
+  assert.deepEqual(buildSparklinePath([], 720, 210, 10), { linePath: '', areaPath: '' })
+  assert.match(buildSparklinePath([0, 0], 720, 210, 0).linePath, /^M 0\.00 209\.00.*720\.00 209\.00$/)
+  assert.equal(buildSparklinePath([5], 720, 210, 10).linePath, 'M 0.00 105.00')
+})
+
 test('formatRateMBps adapts units and does not render negative or non-finite values', () => {
   assert.equal(formatRateMBps(0), '0 B/s')
   assert.equal(formatRateMBps(512), '512 B/s')

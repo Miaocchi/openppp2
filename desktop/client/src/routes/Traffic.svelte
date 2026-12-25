@@ -39,11 +39,11 @@
   $: downSeries = sampleSeries(state?.history, 'rx', snapshot.sparklines?.downMBps, effectiveDownMBps * 8, previewData)
   $: upSeries = sampleSeries(state?.history, 'tx', snapshot.sparklines?.upMBps, effectiveUpMBps * 8, previewData)
   $: sampleCount = sampleCountFor(state?.history, snapshot.sparklines?.downMBps, downSeries, previewData)
-  $: downPath = buildSparklinePath(downSeries, 720, 210)
-  $: upPath = buildSparklinePath(upSeries, 720, 210)
   $: peakDown = Math.max(0, ...downSeries)
   $: peakUp = Math.max(0, ...upSeries)
   $: peakRate = Math.max(peakDown, peakUp)
+  $: downPath = buildSparklinePath(downSeries, 720, 210, peakRate)
+  $: upPath = buildSparklinePath(upSeries, 720, 210, peakRate)
   $: totalDown = Number(metrics.downTotalBytes) || 0
   $: totalUp = Number(metrics.upTotalBytes) || 0
   $: activeCount = Number.isFinite(metrics.activeCount) ? metrics.activeCount : (Number.isFinite(snapshot.aggregate?.activeCount) ? snapshot.aggregate.activeCount : null)

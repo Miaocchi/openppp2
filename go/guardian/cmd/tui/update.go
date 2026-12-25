@@ -175,6 +175,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, m.cycleLogInstance(1))
 			}
 		case "up", "down":
+			if m.currentTab == 2 {
+				var cmd tea.Cmd
+				m.logViewport, cmd = m.logViewport.Update(msg)
+				return m, cmd
+			}
 			cmds = append(cmds, m.handleNavigation(msg))
 		}
 	}
@@ -225,10 +230,6 @@ func (m model) handleNavigation(key tea.KeyMsg) tea.Cmd {
 		if row >= 0 && row < len(m.instances) {
 			m.selectedInstance = m.instances[row].Name
 		}
-		return cmd
-	case 2:
-		var cmd tea.Cmd
-		m.logViewport, cmd = m.logViewport.Update(key)
 		return cmd
 	case 3:
 		var cmd tea.Cmd

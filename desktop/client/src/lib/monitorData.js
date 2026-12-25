@@ -256,10 +256,10 @@ export function aggregateConnections(rows) {
   }
 }
 
-function pathForPoints(points, close = false) {
+function pathForPoints(points, close = false, baseline = 0) {
   if (points.length === 0) return ''
   if (points.length === 1) {
-    return `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}${close ? ` L ${points[0].x.toFixed(2)} 0 Z` : ''}`
+    return `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}${close ? ` L ${points[0].x.toFixed(2)} ${baseline} Z` : ''}`
   }
   let path = `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}`
   for (let index = 1; index < points.length; index += 1) {
@@ -268,27 +268,28 @@ function pathForPoints(points, close = false) {
     const middleX = (previous.x + point.x) / 2
     path += ` C ${middleX.toFixed(2)} ${previous.y.toFixed(2)}, ${middleX.toFixed(2)} ${point.y.toFixed(2)}, ${point.x.toFixed(2)} ${point.y.toFixed(2)}`
   }
-  return close ? `${path} L ${points.at(-1).x.toFixed(2)} 0 L ${points[0].x.toFixed(2)} 0 Z` : path
+  return close ? `${path} L ${points.at(-1).x.toFixed(2)} ${baseline} L ${points[0].x.toFixed(2)} ${baseline} Z` : path
 }
 
-export function buildSparklinePath(values, width = 180, height = 34) {
+export function buildSparklinePath(values, width = 180, height = 34, axisMax = null) {
   const safeWidth = Number.isFinite(width) && width > 0 ? width : 180
   const safeHeight = Number.isFinite(height) && height > 0 ? height : 34
   const numbers = (Array.isArray(values) ? values : [])
     .map(Number)
     .filter(Number.isFinite)
   if (numbers.length === 0) return { linePath: '', areaPath: '' }
-  const min = Math.min(...numbers)
-  const max = Math.max(...numbers)
+  const fixedAxis = Number.isFinite(axisMax) && axisMax >= 0
+  const min = fixedAxis ? 0 : Math.min(...numbers)
+  const max = fixedAxis ? axisMax : Math.max(...numbers)
   const span = max - min
   const inset = Math.min(1, safeHeight / 4)
   const usableHeight = Math.max(0, safeHeight - inset * 2)
   const step = numbers.length > 1 ? safeWidth / (numbers.length - 1) : 0
   const points = numbers.map((value, index) => ({
     x: numbers.length === 1 ? 0 : index * step,
-    y: span === 0 ? safeHeight / 2 : inset + (1 - (value - min) / span) * usableHeight,
+    y: span === 0 ? (fixedAxis ? safeHeight - inset : safeHeight / 2) : inset + (1 - (value - min) / span) * usableHeight,
   }))
-  return { linePath: pathForPoints(points), areaPath: pathForPoints(points, true) }
+  return { linePath: pathForPoints(points), areaPath: pathForPoints(points, true, fixedAxis ? safeHeight - inset : 0) }
 }
 
 export function isKnownGrade(grade) {
