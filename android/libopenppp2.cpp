@@ -2590,7 +2590,7 @@ __LIBOPENPPP2__(jstring) Java_supersocksr_ppp_android_c_libopenppp2_link_1of(JNI
     ProtocolType protocol;
     ppp::string raw;
 
-    ppp::string server = UriAuxiliary::Parse(*url_string, hostname, address, path, port, protocol, &raw, ppp::nullof<YieldContext>());
+    ppp::string server = UriAuxiliary::Parse(*url_string, hostname, address, path, port, protocol, &raw, nullptr, true);
     if (server.empty()) {
         return NULLPTR;
     }

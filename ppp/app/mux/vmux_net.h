@@ -388,6 +388,9 @@ namespace vmux {
             bool                                                                    primed_               = false; ///< True once the initial expected DSN (1) has been established.
         };
 
+        using TxWindow = ppp::app::mux::MuxTxAdmit;
+        using vmux_tx_active_list = vmux::list<uint32_t>;
+
         /**
          * @brief Per-connection transmit queue for byte-based DRR fairness.
          * @details Deficit Round-Robin: each active flow gets a byte quantum per
@@ -399,16 +402,17 @@ namespace vmux {
             size_t                                                                  bytes = 0;             ///< Sum of packet lengths in queue.
             int64_t                                                                  deficit = 0;           ///< DRR deficit (bytes of send credit remaining this round).
             bool                                                                    quantum_due = true;     ///< Add a quantum before the next turn.
-            bool                                                                    active = false;        ///< True while this cid is in active_tx_flows_.
+            bool                                                                    active = false;        ///< Owns one turn, ready or parked.
             uint32_t                                                                visit_count = 0;       ///< Frames popped from this flow in the current DRR visit (reset when requeued to back).
-            bool                                                                    rtx_parked = false;    ///< Held off the active ring by the retransmit send window (active stays true so enqueue does not re-add it).
+            TxWindow                                                                wait = TxWindow::Send;
+            vmux_tx_active_list::iterator                                           turn;                  ///< Stable across splices, valid while active.
         };
 
         typedef vmux::unordered_map<uint32_t, vmux_skt_ptr>                         vmux_skt_map;
         typedef vmux::unordered_map<uint32_t, flow_rx_context>                      vmux_flow_map;
         typedef vmux::unordered_map<uint32_t, flow_tx_context>                      vmux_tx_flow_map;
         typedef vmux::unordered_map<uint32_t, ppp::app::mux::TcpIntentClassifier>   vmux_intent_map;
-        typedef vmux::list<uint32_t>                                                vmux_tx_active_list;
+
     public:
         enum mux_mode {
             mux_mode_compat  = 0,
@@ -718,6 +722,8 @@ namespace vmux {
         void                                                                        finish_tx_completion(const tx_completion_ptr& completion, bool successed) noexcept;
         /** @brief Finish a detached completion list without holding VMUX state locks. */
         static void                                                                 finish_tx_completions(tx_completion_list& completions, bool successed) noexcept;
+        /** @brief Detach a DSN under tx_completion_mutex_; a null list keeps the local write alive. */
+        void                                                                        detach_payload_locked(uint64_t key, tx_completion_list* completions) noexcept;
         /** @brief Begin terminal close once and fail outstanding user completions. */
         bool                                                                        begin_close() noexcept;
         /** @brief True once external close has prevented new work from registering. */
@@ -801,8 +807,12 @@ namespace vmux {
          */
         /** @brief Record one received reliable frame for ACK generation (strand-affine). */
         void                                                                        note_ack_pending(uint32_t connection_id, uint32_t seq, uint64_t now) noexcept;
+        /** @brief Reset coalescing after an ACK or retirement of the last pending space. */
+        void                                                                        reset_ack_batch() noexcept;
         /** @brief Emit a cmd_ack frame when the delayed-ACK policy says so (strand-affine). */
         void                                                                        maybe_send_ack(uint64_t now, bool force) noexcept;
+        /** @brief Re-arm live ACK spaces displaced by a higher-priority control frame. */
+        void                                                                        requeue_displaced_ack(const tx_packet& packet) noexcept;
         /** @brief Process an inbound cmd_ack payload: release acked frames, drive fast retransmit. */
         void                                                                        packet_input_ack(Byte* buffer, int buffer_size, uint64_t now) noexcept;
         /** @brief Process an inbound cmd_fec payload: cache the group, attempt single-loss recovery. */
@@ -826,7 +836,7 @@ namespace vmux {
         /** @brief Arm the reliability maintenance timer (no-op unless negotiated). */
         void                                                                        start_reliability_timer() noexcept;
         /** @brief Drop reliability state of one connection space (flow reset / release). */
-        void                                                                        release_flow_reliability_state(uint32_t connection_id) noexcept;
+        void                                                                        release_flow_reliability_state(uint32_t connection_id, tx_completion_list* abandoned) noexcept;
         /** @brief Fold one sent data frame into the running FEC group (strand-affine). */
         void                                                                        fec_note_sent(const std::shared_ptr<Byte>& packet, int packet_length, uint64_t now) noexcept;
         /** @brief Cache one received data frame and advance pending FEC groups (strand-affine). */
@@ -954,11 +964,15 @@ namespace vmux {
         /** @brief Pop next data frame via deficit round-robin; false if none/credit. */
         bool                                                                        drr_pop_next(tx_packet& out, bool interactive_only = false) noexcept;
         /** @brief Return a frame to the front of its flow queue (send failed). */
-        void                                                                        drr_requeue_front(tx_packet&& packet) noexcept;
+        flow_tx_context&                                                            drr_requeue_front(tx_packet&& packet) noexcept;
         /** @brief Return a frame to its flow queue and park the flow off the DRR ring until an ACK frees retransmit-window bytes. */
-        void                                                                        drr_park_front(tx_packet&& packet) noexcept;
-        /** @brief Put every parked flow back on the DRR ring (strand-affine); returns true when any was parked. */
-        bool                                                                        drr_unpark_all() noexcept;
+        void                                                                        drr_park_front(tx_packet&& packet, TxWindow reason) noexcept;
+        /** @brief Check one flow after its own ACK or terminal release. */
+        void                                                                        drr_offer_flow_credit(uint32_t connection_id) noexcept;
+        /** @brief Resume session waiters whose front frame now fits. */
+        bool                                                                        drr_resume_ready(bool allow_bypass = false) noexcept;
+        /** @brief Drop a flow's queue and its ready or parked turn. */
+        void                                                                        drop_flow_tx(uint32_t connection_id) noexcept;
         /** @brief True when @p connection_id is parked by the retransmit send window. */
         bool                                                                        tx_flow_parked(uint32_t connection_id) const noexcept;
         /** @brief Retransmit-buffer bytes a first send of this frame would add (0 = not tracked). */
@@ -1086,7 +1100,9 @@ namespace vmux {
         std::vector<ppp::app::mux::TcpIntentRule>                                   intent_rules_;
         std::atomic<bool>                                                           intent_routing_enabled_{false};
         vmux_tx_active_list                                                         active_tx_flows_;   ///< RR ring of cids with non-empty TX queues (strand-affine).
-        vmux_tx_active_list                                                         tx_rtx_parked_flows_; ///< cids held off the ring by the retransmit send window; resumed on ACK (strand-affine).
+        vmux_tx_active_list                                                         tx_flow_waiters_;       ///< Only this CID's ACK can return its flow credit.
+        vmux_tx_active_list                                                         tx_session_waiters_;    ///< Any CID can return shared credit.
+        size_t                                                                      tx_min_wait_bytes_ = SIZE_MAX; ///< Lower bound on session waiters' frame lengths.
         size_t                                                                      tx_data_frames_ = 0; ///< Aggregate data frame count across tx_flows_ (for high-water / turbo).
         size_t                                                                      tx_data_bytes_total_ = 0; ///< Aggregate data byte count across tx_flows_.
         tx_packet_ssqueue                                                           tx_ctrl_queue_;     ///< High-priority control-frame queue (flow v2 only); drained before data so SYN / heartbeats are never starved.
@@ -1192,12 +1208,27 @@ namespace vmux {
         uint32_t                                                                    ack_pending_count_ = 0;      ///< Reliable frames received since the last emitted ACK.
         uint64_t                                                                    ack_first_pending_tick_ = 0; ///< Tick the oldest un-ACKed frame arrived (delayed-ACK base).
         uint64_t                                                                    ack_last_sent_tick_ = 0;    ///< Tick the last ACK frame was emitted (suppresses redundant immediate ACKs).
-        vmux::unordered_set<uint32_t>                                               ack_pending_cids_; ///< Sequence spaces not yet included in a successful ACK frame.
+        std::vector<ppp::app::mux::MuxAckBlock>                                     ack_blocks_; ///< Strand scratch for at most one bounded ACK payload.
+        // Small bursts share a contiguous batch. Promote larger ones to
+        // a tree until drained, bounding the cost of inserting or erasing.
+        struct pending_ack_index {
+            struct slot { uint32_t cid; bool refreshed; };
+            std::vector<slot> batch;
+            vmux::map<uint32_t, bool> spill;
+
+            bool empty() const noexcept { return batch.empty() && spill.empty(); }
+            size_t size() const noexcept { return batch.size() + spill.size(); }
+            void clear() noexcept { batch.clear(); spill.clear(); }
+            void note(uint32_t cid) noexcept;
+            bool erase(uint32_t cid, bool submitted = false) noexcept;
+            size_t select(uint32_t cursor, uint32_t* ids) noexcept;
+        }                                                                           ack_pending_cids_;
+        bool                                                                        ack_posting_ = false; ///< A control post may synchronously complete another write.
+        bool                                                                        ack_queue_blocked_ = false; ///< Await an actual control slot after rejection.
         bool                                                                        ack_partial_pending_ = false; ///< More ACK blocks remain after the last successful frame.
         uint32_t                                                                    ack_block_cursor_ = 0; ///< Last sequence space included in an ACK frame.
         uint64_t                                                                    srtt_ms_ = 0;              ///< Smoothed RTT estimate in ms (0 = no sample yet).
         uint64_t                                                                    app_tx_idle_since_ms_ = 0;
-        std::vector<uint64_t>                                                       rtx_pending_;       ///< Retransmit-buffer keys scheduled for re-send.
         std::shared_ptr<boost::asio::steady_timer>                                  reliability_timer_; ///< Maintenance timer (ACK delay / PTO / FEC flush).
 
         ppp::app::mux::MuxFecEncoder                                                fec_encoder_;       ///< Send-side running parity group (strand-affine).

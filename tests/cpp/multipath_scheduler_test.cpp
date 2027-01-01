@@ -1910,6 +1910,50 @@ BOOST_AUTO_TEST_CASE(adaptive_tracks_dynamic_carriers_and_reinitializes_reused_i
     BOOST_TEST(selected.probe);
 }
 
+BOOST_AUTO_TEST_CASE(layout_reuse_tracks_identity_not_position_or_credit) {
+    Scheduler scheduler(1000, 8192);
+    std::vector<Candidate> paths{
+        Measured(7, 5, 1000000, 1000),
+        Measured(42, 150, 1000000, 1000)
+    };
+    paths[0].sent_payload_bytes = 12000;
+    paths[1].generation = 8;
+    const auto pick = [&](std::uint64_t now) {
+        return scheduler.Select(Scheduler::Policy::Adaptive, paths, now, 1024);
+    };
+    BOOST_REQUIRE_EQUAL(pick(1000).carrier_id, 7u);
+    BOOST_TEST(scheduler.FairnessDebtMs(paths[0]) == 12u);
+    paths[0].send_credit_bytes = 0;
+    BOOST_TEST(pick(1001).carrier_id == 42u);
+    paths[0].send_credit_bytes = 4096;
+    BOOST_REQUIRE(pick(2000).probe);
+    BOOST_REQUIRE_EQUAL(scheduler.ProbeRemainingBytes(paths[1]), 7168u);
+
+    std::swap(paths[0], paths[1]);
+    BOOST_TEST(pick(2001).carrier_id == 42u);
+    BOOST_TEST(scheduler.ProbeRemainingBytes(paths[0]) == 6144u);
+    BOOST_TEST(scheduler.FairnessDebtMs(paths[0]) == 0u);
+    BOOST_TEST(scheduler.FairnessDebtMs(paths[1]) > 0u);
+    const Candidate old = paths[0];
+    paths[0].id = paths[1].id;
+    BOOST_TEST(IsStatus(pick(2002).status, Scheduler::Status::InvalidInput));
+    BOOST_TEST(scheduler.ProbeRemainingBytes(old) == 6144u);
+    paths[0] = old;
+    ++paths[0].generation;
+    BOOST_TEST(pick(2003).carrier_id == 7u);
+    BOOST_TEST(!scheduler.GetProbeRuntime().owner_active);
+    BOOST_TEST(scheduler.ProbeRemainingBytes(old) == 0u);
+
+    // Failover prunes missing paths but must not start an adaptive probe clock.
+    scheduler.Select(Scheduler::Policy::Failover, {paths[0]}, 2100, 1024);
+    BOOST_TEST(scheduler.FairnessDebtMs(paths[1]) == 0u);
+    paths[1].sent_payload_bytes = 0;
+    BOOST_TEST(pick(2101).carrier_id == 7u);
+    BOOST_TEST(scheduler.FairnessDebtMs(paths[1]) == 0u);
+    scheduler.Reset();
+    BOOST_TEST(!pick(5000).probe);
+}
+
 BOOST_AUTO_TEST_CASE(probe_respects_state_and_explicit_budget) {
     Scheduler scheduler(1000);
     Candidate fast = Measured(1, 5, 10 * 1024 * 1024, 1000);

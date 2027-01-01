@@ -16,10 +16,13 @@ namespace ppp::app::multipath {
             return false;
         }
 
+        // Lifetime deleters can call back into the manager. Declare the old
+        // owners before the guard so they run after unlocking, even on failure.
+        std::vector<Slot> retired;
         std::lock_guard<std::mutex> lock(mutex_);
+        retired.swap(slots_);
         try {
             configuration_ = configuration;
-            slots_.clear();
             std::size_t slot_count = 0;
             for (const auto& path : configuration_.paths) {
                 slot_count += static_cast<std::size_t>(path.connections);
@@ -57,6 +60,8 @@ namespace ppp::app::multipath {
     }
 
     void PathManager::Stop() noexcept {
+        // Validate bounds the slot count. Keep teardown allocation-free.
+        std::array<std::shared_ptr<void>, ppp::configurations::MultipathConfiguration::MaxConnections> retired;
         std::lock_guard<std::mutex> lock(mutex_);
         for (Slot& slot : slots_) {
             if (slot.control) {
@@ -69,9 +74,10 @@ namespace ppp::app::multipath {
         ++generation_;
         active_attempts_ = 0;
         joined_carriers_ = 0;
-        for (Slot& slot : slots_) {
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            Slot& slot = slots_[i];
             slot.snapshot.generation = generation_;
-            slot.lifetime.reset();
+            retired[i] = std::move(slot.lifetime);
             ProjectSlot(slot);
         }
     }
@@ -115,11 +121,15 @@ namespace ppp::app::multipath {
                 (slot.state == State::Backoff && slot.retry_at_ms <= now_ms);
         };
         std::size_t first = 0;
+        bool prefer_slot_zero = false;
         if (preferred_path) {
             const auto slot = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& candidate) {
                 return candidate.snapshot.path_index == *preferred_path && ready(candidate.snapshot);
             });
-            if (slot != slots_.end()) first = static_cast<std::size_t>(slot - slots_.begin());
+            if (slot != slots_.end()) {
+                first = static_cast<std::size_t>(slot - slots_.begin());
+                prefer_slot_zero = first == 0;
+            }
         }
         if (prefer_unused_path) {
             std::array<bool, ppp::configurations::MultipathConfiguration::MaxPaths> in_use{};
@@ -168,7 +178,9 @@ namespace ppp::app::multipath {
             };
             std::sort(order.begin(), end, [&](std::size_t a, std::size_t b) { return rank(a) < rank(b); });
         }
-        if (first != 0) {
+        // Slot zero can be an explicit demand target, not just the default
+        // scan origin. Leave untargeted adaptive trials in ranked order.
+        if (first != 0 || prefer_slot_zero) {
             auto it = std::find(order.begin(), end, first);
             if (it != end) std::rotate(order.begin(), it, end);
         }
@@ -291,6 +303,7 @@ namespace ppp::app::multipath {
 
     bool PathManager::CarrierLost(const Attempt& attempt, std::uint64_t now_ms,
                                   bool* retry_immediately) noexcept {
+        std::shared_ptr<void> retired;
         std::lock_guard<std::mutex> lock(mutex_);
         if (retry_immediately) *retry_immediately = false;
         if (!IsCurrentLocked(attempt)) return false;
@@ -315,7 +328,7 @@ namespace ppp::app::multipath {
         if (joined_carriers_ > 0) {
             --joined_carriers_;
         }
-        slot.lifetime.reset();
+        retired = std::move(slot.lifetime);
         ProjectSlot(slot);
         if (expedite && slot.snapshot.state == State::Backoff) {
             next_immediate_retry_ms_ = now_ms + 1000;
@@ -325,6 +338,7 @@ namespace ppp::app::multipath {
     }
 
     bool PathManager::CarrierRetired(const Attempt& attempt) noexcept {
+        std::shared_ptr<void> retired;
         std::lock_guard<std::mutex> lock(mutex_);
         if (!IsCurrentLocked(attempt)) return false;
         Slot& slot = slots_[attempt.slot];
@@ -332,7 +346,7 @@ namespace ppp::app::multipath {
         PathTransition transition;
         if (!ApplyControlEvent(slot, PathEvent::Disable, 0, slot.control->Snapshot().generation,
                 transition) || !transition.accepted) return false;
-        slot.lifetime.reset();
+        retired = std::move(slot.lifetime);
         --joined_carriers_;
         ProjectSlot(slot);
         return true;

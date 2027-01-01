@@ -782,11 +782,18 @@ public:
                     std::uint64_t now_ms, std::uint64_t payload_bytes) noexcept {
         if (probe_diagnostics_enabled_) probe_diagnostics_ = {};
         if (candidates.size() > MaxCandidates ||
-            (policy != Policy::Adaptive && policy != Policy::Failover) ||
-            HasDuplicateIds(candidates)) {
+            (policy != Policy::Adaptive && policy != Policy::Failover)) {
             return {Status::InvalidInput, 0, 0, false};
         }
-        PruneTrackers(candidates);
+        // VMUX normally presents the same carrier order for many frames.
+        // Only an exact match to a previously validated layout is a fast path.
+        // Eligibility, telemetry, credit and probe decisions are never cached.
+        if (!MatchesLayout(candidates)) {
+            if (HasDuplicateIds(candidates)) return {Status::InvalidInput, 0, 0, false};
+            PruneTrackers(candidates);
+            if (policy == Policy::Adaptive) AlignTrackers(candidates, now_ms);
+            else aligned_count_.reset(); // Failover must not create adaptive history.
+        }
         if (policy == Policy::Failover) return SelectFailover(candidates, payload_bytes);
         return SelectAdaptive(candidates, now_ms, payload_bytes);
     }
@@ -798,6 +805,7 @@ public:
 
     void Reset() noexcept {
         trackers_ = {};
+        aligned_count_.reset();
         probe_diagnostics_ = {};
         last_probe_ms_ = 0;
         probe_owner_active_ = false;
@@ -807,6 +815,8 @@ public:
     }
 
     std::uint64_t ProbeRemainingBytes(const Candidate& candidate) const noexcept {
+        if (!probe_owner_active_ || candidate.id != probe_owner_id_ ||
+            candidate.generation != probe_owner_generation_) return 0;
         for (const Tracker& tracker : trackers_) {
             if (tracker.used && tracker.id == candidate.id &&
                 tracker.generation == candidate.generation) {
@@ -844,6 +854,7 @@ public:
         return plateau_probe_budget_bytes_;
     }
     void SetProbeDiagnosticsEnabled(bool enabled) noexcept {
+        if (probe_diagnostics_enabled_ == enabled) return;
         probe_diagnostics_enabled_ = enabled;
         if (!enabled) probe_diagnostics_ = {};
     }
@@ -1060,9 +1071,9 @@ private:
     // rather than ratcheted.
     void UpdateFairnessDebt(const std::vector<Candidate>& candidates,
                             std::uint64_t now_ms) noexcept {
-        for (const Candidate& candidate : candidates) {
-            Tracker* tracker = FindTracker(candidate);
-            if (!tracker) continue;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const auto& candidate = candidates[i];
+            Tracker* tracker = &trackers_[i];
 
             const bool fresh = MetricsAreFresh(candidate, now_ms) &&
                 candidate.throughput_bytes_per_second &&
@@ -1195,18 +1206,18 @@ private:
                              std::uint64_t payload_bytes) noexcept {
         // Trackers must exist before costing so the service debt advances even
         // for carriers that are currently ineligible or out of credit.
-        EnsureTrackers(candidates, now_ms);
         UpdateFairnessDebt(candidates, now_ms);
         bool any_eligible = false;
         const Candidate* best = nullptr;
         std::uint64_t best_cost = std::numeric_limits<std::uint64_t>::max();
-        for (const Candidate& candidate : candidates) {
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const auto& candidate = candidates[i];
             if (!IsCandidateEligible(Policy::Adaptive, candidate)) continue;
             any_eligible = true;
             if (!HasCredit(candidate, payload_bytes)) continue;
             const std::uint64_t arrival = EstimateArrival(candidate, now_ms, payload_bytes);
             const std::uint64_t cost = SaturatingAdd(arrival,
-                FairnessCost(candidate));
+                BoundedDebtMs(trackers_[i].fairness_debt_ms));
             if (!best || cost < best_cost || (cost == best_cost && candidate.id < best->id)) {
                 best = &candidate;
                 best_cost = cost;
@@ -1477,22 +1488,35 @@ private:
         return nullptr;
     }
 
-    void EnsureTrackers(const std::vector<Candidate>& candidates,
-                        std::uint64_t now_ms) noexcept {
-        for (const Candidate& candidate : candidates) {
-            if (FindTracker(candidate)) continue;
-            for (Tracker& tracker : trackers_) {
-                if (tracker.used) continue;
-                tracker.id = candidate.id;
-                tracker.last_selected_ms = now_ms;
-                // A newly tracked path waits one probe interval, as before,
-                // but only probe activity extends that wait after this point.
-                tracker.last_probe_ms = now_ms;
-                tracker.generation = candidate.generation;
-                tracker.used = true;
-                break;
-            }
+    bool MatchesLayout(const std::vector<Candidate>& candidates) const noexcept {
+        if (!aligned_count_ || *aligned_count_ != candidates.size()) return false;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (trackers_[i].id != candidates[i].id ||
+                trackers_[i].generation != candidates[i].generation) return false;
         }
+        return true;
+    }
+
+    void AlignTrackers(const std::vector<Candidate>& candidates,
+                       std::uint64_t now_ms) noexcept {
+        // Pruning removed absent generations. Move surviving history with
+        // its identity, not its old position; only new paths get fresh clocks.
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const auto& candidate = candidates[i];
+            Tracker* tracker = FindTracker(candidate);
+            if (!tracker) {
+                // Unique IDs and the validated size guarantee a free slot.
+                tracker = &*std::find_if(trackers_.begin() + i, trackers_.end(),
+                    [](const Tracker& item) { return !item.used; });
+                tracker->id = candidate.id;
+                tracker->generation = candidate.generation;
+                tracker->last_selected_ms = now_ms;
+                tracker->last_probe_ms = now_ms;
+                tracker->used = true;
+            }
+            if (tracker != &trackers_[i]) std::swap(trackers_[i], *tracker);
+        }
+        aligned_count_ = candidates.size();
     }
 
     void ClearProbeState() noexcept {
@@ -1528,6 +1552,7 @@ private:
     static constexpr std::uint64_t DefaultProbeBurstBytes = 2 * 1024 * 1024;
     static constexpr std::uint64_t MaxProbeBurstBytes = 32 * 1024 * 1024;
     std::array<Tracker, MaxCandidates> trackers_{};
+    std::optional<std::size_t> aligned_count_;
     std::array<ProbeDiagnosticEntry, MaxCandidates> probe_diagnostics_{};
     bool probe_diagnostics_enabled_ = false;
     bool probe_owner_active_ = false;

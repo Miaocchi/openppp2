@@ -573,7 +573,7 @@ namespace ppp {
                 
                 output_protocol = IForwarding::ProtocolType_HttpProxy;
                 output_endpoint = boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::any(), IPEndPoint::MinPort);
-                server_url = ppp::auxiliary::UriAuxiliary::Parse(in, hostname, address, path, port, protocol, nullof<YieldContext>());
+                server_url = ppp::auxiliary::UriAuxiliary::Parse(in, hostname, address, path, port, protocol, nullptr, nullptr, true);
 
                 if (server_url.empty()) {
                     return false;

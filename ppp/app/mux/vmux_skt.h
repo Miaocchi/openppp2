@@ -181,7 +181,6 @@ namespace vmux {
         bool                                            fc_rx_versioned_ = false; ///< True once a versioned peer XON/XOFF was applied.
 
         std::shared_ptr<boost::asio::ip::tcp::socket>   tx_socket_;         ///< Local TCP socket to which inbound data is forwarded.
-        std::shared_ptr<Byte>                           tx_buffer_;         ///< Persistent receive buffer for the local socket read loop.
         
         ContextPtr                                      tx_context_;        ///< ASIO execution context for the local socket operations.
         StrandPtr                                       tx_strand_;         ///< Optional strand serializing local socket callbacks.

@@ -1,6 +1,7 @@
 #define BOOST_TEST_MODULE vmux_ack_tracker_test
 #include <boost/test/included/unit_test.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -214,4 +215,69 @@ BOOST_AUTO_TEST_CASE(decode_rejects_malformed_payloads) {
     const std::uint8_t garbage[] = { 1, 0, 0, 0, 1, 0, 0, 0, 5, 1,
         0, 0, 0, 1, 0, 0, 0, 5, 0xAA };
     BOOST_TEST(!mux::DecodeMuxAckFrame(garbage, sizeof(garbage), 8, 24, decoded));
+}
+
+BOOST_AUTO_TEST_CASE(exact_ack_size_includes_only_the_newest_encodable_ranges) {
+    mux::MuxAckBlock blocks[] = {
+        {0, 4, {{1, 4}}},
+        {UINT32_MAX, 11, {{2, 3}, {7, 7}, {9, 11}}}
+    };
+    const auto size = mux::MuxAckFrameSize(blocks, 2, 2);
+    BOOST_REQUIRE_EQUAL(size, 1u + 2 * 9 + 3 * 8);
+    std::vector<std::uint8_t> wire(size + 1, 0xa5);
+    BOOST_TEST(mux::EncodeMuxAckFrame(blocks, 2, wire.data(), size - 1, 2) == 0u);
+    BOOST_TEST(std::all_of(wire.begin(), wire.end(), [](auto b) { return b == 0xa5; }));
+    BOOST_REQUIRE_EQUAL(mux::EncodeMuxAckFrame(blocks, 2, wire.data(), size, 2), size);
+    BOOST_TEST(wire.back() == 0xa5);
+    std::vector<mux::MuxAckBlock> decoded;
+    BOOST_REQUIRE(mux::DecodeMuxAckFrame(wire.data(), size, 2, 2, decoded));
+    BOOST_REQUIRE_EQUAL(decoded.size(), 2u);
+    BOOST_TEST(decoded[1].connection_id == UINT32_MAX);
+    BOOST_REQUIRE_EQUAL(decoded[1].ranges.size(), 2u);
+    BOOST_TEST(decoded[1].ranges[0].start == 7u);
+    BOOST_TEST(decoded[1].ranges[1].end == 11u);
+}
+
+BOOST_AUTO_TEST_CASE(ack_size_rejects_empty_or_overflowing_wire_counts_before_writing) {
+    mux::MuxAckBlock block{1, 511, {}};
+    BOOST_TEST(mux::MuxAckFrameSize(&block, 1, 24) == 0u);
+    for (unsigned i = 0; i < 256; ++i) block.ranges.push_back({2 * i, 2 * i});
+    BOOST_TEST(mux::MuxAckFrameSize(nullptr, 1, 24) == 0u);
+    BOOST_TEST(mux::MuxAckFrameSize(&block, 0, 24) == 0u);
+    BOOST_TEST(mux::MuxAckFrameSize(&block, 256, 24) == 0u);
+    BOOST_TEST(mux::MuxAckFrameSize(&block, 1, 0) == 0u);
+    BOOST_TEST(mux::MuxAckFrameSize(&block, 1, 255) == mux::MuxAckFrameMaxSize(1, 255));
+    std::vector<std::uint8_t> wire(mux::MuxAckFrameMaxSize(1, 256), 0xa5);
+    BOOST_TEST(mux::EncodeMuxAckFrame(&block, 1, wire.data(), wire.size(), 256) == 0u);
+    BOOST_TEST(wire.front() == 0xa5);
+}
+
+BOOST_AUTO_TEST_CASE(reused_decode_output_cannot_leak_old_blocks_or_partial_credit) {
+    std::vector<mux::MuxAckBlock> blocks(8);
+    for (unsigned i = 0; i < blocks.size(); ++i) {
+        blocks[i].connection_id = i;
+        blocks[i].largest = 47;
+        for (unsigned j = 1; j <= 47; j += 2) blocks[i].ranges.push_back({j, j});
+    }
+    const auto cap = mux::MuxAckFrameMaxSize(8, 24);
+    std::vector<std::uint8_t> wire(cap);
+    BOOST_REQUIRE_EQUAL(mux::MuxAckFrameSize(blocks.data(), 8, 24), cap);
+    BOOST_REQUIRE_EQUAL(mux::EncodeMuxAckFrame(blocks.data(), 8, wire.data(), cap, 24), cap);
+    std::vector<mux::MuxAckBlock> out;
+    BOOST_REQUIRE(mux::DecodeMuxAckFrame(wire.data(), cap, 8, 24, out));
+    BOOST_REQUIRE_EQUAL(out.size(), 8u);
+    BOOST_REQUIRE_EQUAL(out.back().ranges.size(), 24u);
+    const mux::MuxAckBlock small{9, 2, {{2, 2}}};
+    std::uint8_t one[18] = {};
+    BOOST_REQUIRE_EQUAL(mux::EncodeMuxAckFrame(&small, 1, one, sizeof(one), 24), sizeof(one));
+    BOOST_REQUIRE(mux::DecodeMuxAckFrame(one, sizeof(one), 8, 24, out));
+    BOOST_REQUIRE_EQUAL(out.size(), 1u);
+    BOOST_TEST(out[0].connection_id == 9u);
+    BOOST_REQUIRE_EQUAL(out[0].ranges.size(), 1u);
+    BOOST_TEST(out[0].ranges[0].start == 2u);
+    BOOST_TEST(!mux::DecodeMuxAckFrame(wire.data(), cap - 1, 8, 24, out));
+    BOOST_TEST(out.empty());
+    BOOST_REQUIRE(mux::DecodeMuxAckFrame(wire.data(), cap, 8, 24, out));
+    BOOST_TEST(!mux::DecodeMuxAckFrame(nullptr, 0, 8, 24, out));
+    BOOST_TEST(out.empty());
 }

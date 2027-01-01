@@ -1,4 +1,9 @@
 * text=auto eol=lf
+# These legacy blobs contain CRLF. Check actual trailing spaces without
+# treating the carriage return as one or rewriting unrelated lines.
+/CMakeLists.txt whitespace=cr-at-eol
+ppp/app/mux/vmux_skt.cpp whitespace=cr-at-eol
+ppp/app/mux/vmux_skt.h whitespace=cr-at-eol
 ppp/app/server/VirtualEthernetDatagramPort.cpp whitespace=cr-at-eol
 *.vcxproj whitespace=cr-at-eol
 *.vcxproj.filters whitespace=cr-at-eol

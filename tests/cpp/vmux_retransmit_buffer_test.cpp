@@ -1,9 +1,11 @@
 #define BOOST_TEST_MODULE vmux_retransmit_buffer_test
 #include <boost/test/included/unit_test.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ppp/app/mux/MuxRetransmitBuffer.h>
@@ -437,6 +439,57 @@ BOOST_AUTO_TEST_CASE(link_exit_and_flow_clear_keep_reused_id_accounting_exact) {
     BOOST_TEST(rtx.LinkBytes(5) == 0u);
 }
 
+BOOST_AUTO_TEST_CASE(sparse_ack_ages_only_holes_behind_newly_released_sequences) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    std::vector<std::uint64_t> fast;
+    const auto track = [&](std::uint32_t seq) {
+        BOOST_REQUIRE(rtx.Track(7, seq, make_frame(1), 10, 1000, 1024));
+    };
+    track(10);
+    rtx.Ack(7, 10, {{10, 10}}, 1010, 3, 0, fast);
+    for (auto seq : {2u, 3u, 5u, 6u, 8u, 9u}) track(seq);
+    BOOST_REQUIRE(rtx.Track(8, 2, make_frame(2), 10, 1000, 1024));
+
+    // DSN 10 is repeated. Only DSNs 3 and 6 supply new evidence.
+    const std::vector<mux::MuxAckRange> ranges{{3, 3}, {6, 6}, {10, 10}};
+    std::vector<std::uint64_t> released;
+    rtx.Ack(7, 10, ranges, 1100, 3, 0, fast, nullptr, nullptr, nullptr, nullptr, false, &released);
+    BOOST_REQUIRE_EQUAL(released.size(), 2u);
+    for (auto seq : {2u, 5u, 8u, 9u}) {
+        auto* entry = rtx.Find(Buffer::Key(7, seq));
+        BOOST_REQUIRE(entry);
+        BOOST_TEST(entry->gap_observed_tick == (seq < 6 ? 1100u : 0u));
+    }
+    BOOST_REQUIRE(rtx.Find(Buffer::Key(8, 2)));
+    BOOST_TEST(rtx.Find(Buffer::Key(8, 2))->gap_observed_tick == 0u);
+
+    // No new delivery, but fast retransmit must still examine the holes.
+    rtx.Ack(7, 10, ranges, 1200, 3, 0, fast, nullptr, nullptr, nullptr, nullptr, true, &released);
+    BOOST_TEST(released.empty());
+    BOOST_TEST(fast.size() == 2u);
+    BOOST_TEST(rtx.Find(Buffer::Key(7, 8))->gap_observed_tick == 0u);
+    rtx.Ack(7, 10, {{9, 10}}, 1300, 3, 0, fast);
+    BOOST_TEST(rtx.Find(Buffer::Key(7, 8))->gap_observed_tick == 1300u);
+    BOOST_TEST(rtx.Find(Buffer::Key(7, 5))->gap_observed_tick == 1100u);
+}
+
+BOOST_AUTO_TEST_CASE(gap_observation_handles_wrap_and_excludes_exact_half_space) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    std::vector<std::uint64_t> fast;
+    for (std::uint32_t seq : {0u, 1u, 0x7fffffffu, 0x80000000u, 0x80000001u, 0xfffffffeu, 0xffffffffu}) {
+        BOOST_REQUIRE(rtx.Track(0, seq, make_frame(1), 10, 1000, 1024));
+    }
+    // Zero, not the numerically largest released DSN, is the newest here.
+    rtx.Ack(0, 0, {{0, 0}, {0xfffffffeu, 0xfffffffeu}}, 1100, 3, 0, fast);
+    for (auto seq : {1u, 0x7fffffffu, 0x80000000u, 0x80000001u, 0xffffffffu}) {
+        auto* entry = rtx.Find(Buffer::Key(0, seq));
+        BOOST_REQUIRE(entry);
+        BOOST_TEST(entry->gap_observed_tick == (seq > 0x80000000u ? 1100u : 0u));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(aged_gap_is_eligible_for_one_cross_carrier_retry) {
     mux::MuxRetransmitBuffer rtx;
     const auto missing = mux::MuxRetransmitBuffer::Key(7, 1);
@@ -455,4 +508,385 @@ BOOST_AUTO_TEST_CASE(aged_gap_is_eligible_for_one_cross_carrier_retry) {
     expired.clear();
     rtx.CollectExpired(5000, 500, 3000, 32, expired, 2, true);
     BOOST_TEST(expired.empty());
+}
+
+BOOST_AUTO_TEST_CASE(ack_block_scratch_is_replaced_even_for_a_drained_flow) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    for (std::uint32_t seq = 1; seq <= 4; ++seq) {
+        BOOST_REQUIRE(rtx.Track(3, seq, make_frame(seq), 10, 1000 + seq, 100, 1, {}, 8));
+    }
+    // Ranges may be unsorted or overlap. Charge each frame exactly once,
+    // and pick the newest usable original even if the final DSN was retried.
+    rtx.MarkRetransmitted(Buffer::Key(3, 4), 1050, 2);
+    std::uint64_t payload = 0;
+    std::vector<std::uint64_t> fast{77}, released;
+    std::uint16_t link = 0;
+    std::unordered_map<std::uint16_t, std::size_t> credit;
+    const auto sample = rtx.Ack(3, 4, {{3, 4}, {1, 3}, {2, 2}}, 1100, 3, 0,
+        fast, &link, &credit, nullptr, &payload, true, &released);
+    BOOST_TEST(sample == 97u);
+    BOOST_TEST(link == 1u);
+    BOOST_TEST(credit.at(1) == 30u);
+    BOOST_TEST(credit.at(2) == 10u);
+    BOOST_TEST(payload == 32u);
+    BOOST_REQUIRE_EQUAL(released.size(), 4u);
+    std::sort(released.begin(), released.end());
+    for (std::uint32_t i = 0; i < 4; ++i) BOOST_TEST(released[i] == Buffer::Key(3, i + 1));
+
+    BOOST_TEST(rtx.Ack(3, 4, {{1, 4}}, 1110, 3, 0, fast, &link, &credit,
+        nullptr, &payload, true, &released) == 0u);
+    BOOST_TEST(released.empty());
+    BOOST_TEST(credit.empty());
+    BOOST_TEST(link == 0u);
+    BOOST_TEST(payload == 32u);
+    BOOST_REQUIRE_EQUAL(fast.size(), 1u);
+    BOOST_TEST(fast.front() == 77u);
+}
+
+BOOST_AUTO_TEST_CASE(fast_retry_only_follows_advancing_feedback_across_dsn_wrap) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    const auto hole = UINT32_MAX - 3;
+    for (auto seq : {hole, 0u, 2u}) {
+        BOOST_REQUIRE(rtx.Track(7, seq, make_frame(1), 10, 1000, 1024));
+    }
+    std::vector<std::uint64_t> fast;
+    // Exactly half the DSN space has no unambiguous direction.
+    BOOST_REQUIRE(rtx.Track(8, 0x80000000u, make_frame(1), 10, 1000, 1024));
+    rtx.Ack(8, 0, {{0, 0}}, 1100, 3, 0, fast);
+    BOOST_TEST(fast.empty());
+    rtx.Ack(7, 0, {{0, 0}}, 1100, 3, 0, fast);
+    BOOST_REQUIRE_EQUAL(fast.size(), 1u);
+    BOOST_TEST(fast.front() == Buffer::Key(7, hole));
+    fast.clear();
+    rtx.Ack(7, 0, {{0, 0}}, 1101, 3, 0, fast);
+    BOOST_TEST(fast.empty());
+    // A delayed pre-wrap ACK must not make the new DSN 2 look lost.
+    rtx.Ack(7, UINT32_MAX, {{UINT32_MAX, UINT32_MAX}}, 1102, 3, 0, fast);
+    BOOST_TEST(fast.empty());
+
+    rtx.EraseCid(7);
+    BOOST_REQUIRE(rtx.Track(7, 1, make_frame(1), 10, 1200, 1024));
+    for (auto largest : {6u, 5u, 6u, 8u}) {
+        rtx.Ack(7, largest, {{largest, largest}}, 1300, 3, 0, fast);
+    }
+    BOOST_TEST(fast.size() == 2u); // 6 then 8, never 5 or the repeated 6
+}
+
+BOOST_AUTO_TEST_CASE(per_flow_index_preserves_global_send_order_across_rehash_reset_and_move) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    auto frame = make_frame(3);
+    std::vector<std::uint64_t> expected, fast;
+    for (auto seq : {UINT32_MAX, 0u, 1u}) {
+        for (unsigned cid = 1; cid <= 320; ++cid) {
+            BOOST_REQUIRE(rtx.Track(cid, seq, frame, 10, 1000, 0, 5));
+            if (cid % 3 != 1 && (cid != 320 || seq != 1)) expected.push_back(Buffer::Key(cid, seq));
+        }
+    }
+    for (unsigned cid = 1; cid <= 320; cid += 3) rtx.EraseCid(cid);
+    rtx.Ack(320, 1, {{1, 1}}, 1001, 3, 0, fast);
+    BOOST_REQUIRE(rtx.Track(1, 0, frame, 10, 1100, 0, 5));
+    expected.push_back(Buffer::Key(1, 0));
+
+    Buffer moved(std::move(rtx));
+    BOOST_TEST(rtx.size() == 0u);
+    BOOST_TEST(rtx.bytes() == 0u);
+    BOOST_REQUIRE(rtx.Track(9, 2, frame, 10, 1200, 0, 3));
+    rtx = std::move(moved);
+    BOOST_TEST(rtx.LinkBytes(3) == 0u);
+    BOOST_TEST(rtx.LinkBytes(5) == expected.size() * 10);
+    std::vector<std::uint64_t> retries;
+    rtx.CollectExpired(2000, 30, 1000, 2000, retries);
+    BOOST_CHECK_EQUAL_COLLECTIONS(retries.begin(), retries.end(), expected.begin(), expected.end());
+    retries.clear();
+    rtx.TakeLinkInflight(5, retries);
+    BOOST_CHECK_EQUAL_COLLECTIONS(retries.begin(), retries.end(), expected.begin(), expected.end());
+    BOOST_TEST(rtx.LinkBytes(5) == 0u);
+    rtx.Clear();
+    BOOST_TEST(rtx.size() == 0u);
+    BOOST_TEST(frame.use_count() == 1);
+}
+
+BOOST_AUTO_TEST_CASE(live_repair_queue_tracks_ack_reset_reuse_and_carrier_exit) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    auto data = make_frame(3);
+    auto add = [&](unsigned cid, unsigned seq) {
+        BOOST_REQUIRE(rtx.Track(cid, seq, data, 10, 1000, 0, 4));
+        return Buffer::Key(cid, seq);
+    };
+    const auto zero = add(0, 0);
+    const auto a = add(1, 7);
+    const auto b = add(2, 3);
+    const auto c = add(1, 8);
+    const auto d = add(3, 1);
+    std::uint64_t front = UINT64_MAX;
+    auto expect = [&](std::uint64_t key, std::size_t count) {
+        BOOST_REQUIRE_EQUAL(rtx.PendingCount(), count);
+        BOOST_REQUIRE(rtx.NextRetry(front) == rtx.Find(key));
+        BOOST_TEST(front == key);
+    };
+
+    BOOST_TEST(!rtx.QueueRetry(b, nullptr));
+    BOOST_REQUIRE(rtx.QueueRetry(zero, "pto"));
+    BOOST_REQUIRE(rtx.QueueRetry(b, "fast"));
+    BOOST_REQUIRE(rtx.QueueRetry(a, "pto"));
+    BOOST_TEST(!rtx.QueueRetry(a, "fast"));
+    expect(zero, 3); // Key(0,0) is valid; not an empty-queue sentinel.
+    rtx.CancelRetry(zero);
+    rtx.CancelRetry(zero);
+    BOOST_TEST(!rtx.HasPendingRetry(0));
+    rtx.TakeLinkInflight(4);
+    expect(b, 5); // Preserve pending order. Orphans join in original send order.
+    BOOST_TEST(rtx.LinkBytes(4) == 0u);
+    std::vector<std::uint64_t> fast;
+    rtx.Ack(1, 7, {{7, 7}}, 1100, 3, 0, fast); // unlink middle
+    BOOST_TEST(rtx.HasPendingRetry(1)); // DSN 8 is still waiting
+    expect(b, 4);
+    rtx.EraseCid(2); // unlink head
+    BOOST_REQUIRE(rtx.QueueRetry(add(2, 3), "pto")); // same key, different lifetime
+    expect(zero, 4);
+    rtx.MarkRetransmitted(zero, 1150, 5);
+    expect(c, 3);
+    rtx.Ack(1, 8, {{8, 8}}, 1200, 3, 0, fast);
+    BOOST_TEST(!rtx.HasPendingRetry(1));
+    expect(d, 2);
+    rtx.EraseCid(2); // unlink tail
+    expect(d, 1);
+    rtx.MarkRetransmitted(d, 1250, 5);
+    BOOST_TEST(!rtx.HasPendingRetry(3));
+    BOOST_TEST(rtx.NextRetry(front) == nullptr);
+    BOOST_TEST(rtx.PendingCount() == 0u);
+    BOOST_TEST(rtx.LinkBytes(5) == 20u);
+}
+
+BOOST_AUTO_TEST_CASE(aged_gap_filter_survives_reorder_reset_retransmit_and_link_reuse) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    std::vector<std::uint64_t> candidates;
+    auto hole = [&](std::uint32_t cid, std::uint64_t now) {
+        BOOST_REQUIRE(rtx.Track(cid, 1, make_frame(1), 10, 1000, 0, 1));
+        BOOST_REQUIRE(rtx.Track(cid, 2, make_frame(2), 10, 1001, 0, 2));
+        rtx.Ack(cid, 2, {{2, 2}}, now, 3, 0, candidates);
+        BOOST_REQUIRE(candidates.empty());
+    };
+    auto check = [&](std::uint64_t now, std::vector<std::uint64_t> expected) {
+        std::vector<std::uint64_t> expired;
+        rtx.CollectExpired(now, 500, 3000, 32, expired, 1, true);
+        BOOST_CHECK_EQUAL_COLLECTIONS(expired.begin(), expired.end(), expected.begin(), expected.end());
+    };
+
+    hole(7, 1200);
+    hole(8, 1100); // Delayed feedback can carry an earlier tick.
+    check(1599, {});
+    check(1600, {Buffer::Key(8, 1)});
+    check(1700, {Buffer::Key(7, 1), Buffer::Key(8, 1)});
+    rtx.EraseCid(8);
+    check(1700, {Buffer::Key(7, 1)});
+    rtx.MarkRetransmitted(Buffer::Key(7, 1), 1700, 1); // same carrier
+    check(2500, {});
+    BOOST_TEST(rtx.LinkBytes(1) == 10u);
+    hole(9, 2600);
+    check(3100, {Buffer::Key(9, 1)});
+    rtx.TakeLinkInflight(1);
+    hole(10, 3200);
+    check(3699, {});
+    check(3700, {Buffer::Key(10, 1)});
+    rtx.Ack(10, 1, {{1, 1}}, 3800, 3, 0, candidates);
+    check(4700, {});
+}
+
+BOOST_AUTO_TEST_CASE(hinted_tracking_preserves_a_live_key_across_wrap_and_full_window_reuse) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    auto packet = make_frame(1);
+    const auto key = Buffer::Key(7, 0);
+    BOOST_REQUIRE(rtx.Track(7, UINT32_MAX, packet, 10, 1000, 0, 1));
+    BOOST_REQUIRE(rtx.Track(7, 0, packet, 10, 1001, 0, 1));
+    const auto* retained = rtx.Find(key);
+    BOOST_REQUIRE(retained && rtx.QueueRetry(key, "pto"));
+    for (std::uint32_t i = 254; i; --i) {
+        BOOST_REQUIRE(rtx.Track(7, i, packet, 10, 1002, 0, 1));
+    }
+    BOOST_REQUIRE(rtx.Track(7, 0, make_frame(2), 77, 2000, 0, 2));
+    BOOST_REQUIRE(rtx.Find(key) == retained);
+    BOOST_TEST(retained->first_sent_tick == 1001u);
+    BOOST_TEST(retained->buffer.get() == packet.get());
+    BOOST_TEST(rtx.size() == 256u);
+    BOOST_TEST(rtx.LinkBytes(1) == 2560u);
+    BOOST_TEST(rtx.LinkBytes(2) == 0u);
+    std::vector<std::uint64_t> fast;
+    rtx.Ack(7, 254, {{UINT32_MAX, UINT32_MAX}, {0, 254}}, 2100, 3, 0, fast);
+    BOOST_TEST(rtx.bytes() == 0u);
+    BOOST_TEST(rtx.PendingCount() == 0u);
+    BOOST_TEST(packet.use_count() == 1);
+    BOOST_REQUIRE(rtx.Track(7, 0, make_frame(3), 77, 2200, 0, 2));
+    BOOST_TEST(rtx.Find(key)->first_sent_tick == 2200u);
+    BOOST_TEST(rtx.LinkBytes(2) == 77u);
+}
+
+BOOST_AUTO_TEST_CASE(fast_retransmit_requires_forward_progress_across_wrap) {
+    mux::MuxRetransmitBuffer rtx;
+    for (auto seq : {UINT32_MAX - 2u, UINT32_MAX, 0u, 1u, 4u}) {
+        BOOST_REQUIRE(rtx.Track(7, seq, make_frame(1), 100, 1000, 1024));
+    }
+    std::vector<std::uint64_t> fast;
+    rtx.Ack(7, UINT32_MAX, {{UINT32_MAX, UINT32_MAX}}, 1100, 3, 0, fast);
+    BOOST_TEST(fast.empty()); // Post-wrap frames are newer than this ACK.
+    rtx.Ack(7, 0, {{0, 0}}, 1110, 3, 0, fast);
+    BOOST_REQUIRE_EQUAL(fast.size(), 1u);
+    BOOST_TEST(fast.front() == rtx.Key(7, UINT32_MAX - 2u));
+    fast.clear();
+    rtx.Ack(7, 1, {{1, 1}}, 1120, 3, 0, fast);
+    BOOST_REQUIRE_EQUAL(fast.size(), 1u);
+    fast.clear();
+    rtx.Ack(7, 0, {{0, 0}}, 1130, 3, 0, fast);
+    BOOST_TEST(fast.empty());
+}
+
+BOOST_AUTO_TEST_CASE(interleaved_flow_reset_preserves_global_expiry_order) {
+    mux::MuxRetransmitBuffer rtx;
+    for (auto seq : {1u, 2u}) {
+        for (auto cid : {0u, 7u, 9u}) {
+            BOOST_REQUIRE(rtx.Track(cid, seq, make_frame(1), 100, 1000, 1024, 3));
+        }
+    }
+    std::vector<std::uint64_t> fast, released, expired;
+    auto ack = [&] { rtx.Ack(7, 2, {{2, 2}}, 1100, 3, 0, fast, nullptr,
+        nullptr, nullptr, nullptr, true, &released); };
+    ack();
+    BOOST_REQUIRE_EQUAL(released.size(), 1u);
+    BOOST_TEST(released.front() == rtx.Key(7, 2));
+    rtx.EraseCid(7);
+    ack();
+    BOOST_TEST(released.empty());
+    BOOST_TEST(rtx.LinkBytes(3) == 400u);
+    rtx.CollectExpired(1200, 100, 500, 10, expired);
+    const std::vector<std::uint64_t> expected{rtx.Key(0, 1), rtx.Key(9, 1), rtx.Key(0, 2), rtx.Key(9, 2)};
+    BOOST_TEST(expired == expected, boost::test_tools::per_element());
+}
+
+BOOST_AUTO_TEST_CASE(cid_rehash_partial_ack_reset_and_reuse_preserve_carrier_order) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    auto frame = make_frame(1);
+    // Grow the flow and frame indexes with interleaved, overlapping DSNs.
+    std::vector<std::uint64_t> remaining;
+    for (std::uint32_t seq = 1; seq <= 6; ++seq) {
+        for (std::uint32_t cid = 1; cid <= 128; ++cid) {
+            BOOST_REQUIRE(rtx.Track(cid, seq, frame, 10, 1000, 0, 1));
+            if (cid == 31 || (cid == 17 && seq != 1 && seq != 4)) continue;
+            remaining.push_back(Buffer::Key(cid, seq));
+        }
+    }
+    // Remove head, adjacent internal nodes and overlapping ranges. The
+    // advertised largest itself isn't in flight. Don't age another CID.
+    std::vector<std::uint64_t> fast;
+    rtx.Ack(17, 12, {{5, 6}, {2, 3}, {3, 3}}, 1100, 3, 0, fast,
+        nullptr, nullptr, nullptr, nullptr, false);
+    BOOST_TEST(fast.empty());
+    BOOST_TEST(rtx.CidBytes(17) == 20u);
+    for (auto cid : {17u, 18u}) {
+        for (auto seq : {1u, 4u}) {
+            const auto* entry = rtx.Find(Buffer::Key(cid, seq));
+            BOOST_REQUIRE(entry);
+            BOOST_TEST(entry->gap_observed_tick == (cid == 17 ? 1100u : 0u));
+        }
+    }
+
+    rtx.EraseCid(31);
+    rtx.EraseCid(31);
+    BOOST_REQUIRE(rtx.Track(31, 1, frame, 10, 1110, 0, 1));
+    remaining.push_back(Buffer::Key(31, 1));
+    BOOST_TEST(rtx.LinkBytes(1) == remaining.size() * 10);
+    std::vector<std::uint64_t> expired, lost;
+    rtx.CollectExpired(1300, 100, 1000, 1024, expired);
+    BOOST_TEST(expired == remaining, boost::test_tools::per_element());
+    rtx.TakeLinkInflight(1, lost);
+    BOOST_TEST(lost == remaining, boost::test_tools::per_element());
+    BOOST_TEST(rtx.LinkBytes(1) == 0u);
+    rtx.Clear();
+    BOOST_TEST(frame.use_count() == 1);
+}
+
+BOOST_AUTO_TEST_CASE(overlapping_and_wide_ack_ranges_share_delivery_and_gap_state) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    auto frame = make_frame(1);
+    constexpr std::uint32_t cid = 37;
+    for (std::uint32_t seq = 0; seq < 16; ++seq)
+        BOOST_REQUIRE(rtx.Track(cid, seq, frame, 100, 1000 + seq, 1600, 2, {}, 80));
+
+    // Repeating a retained key still succeeds with no remaining credit.
+    BOOST_TEST(rtx.Track(cid, 0, frame, 1, 9999, 1600, 9));
+    BOOST_TEST(!rtx.Track(cid, 16, frame, 1, 9999, 1600, 9));
+    std::vector<std::uint64_t> fast, released;
+    std::uint64_t payload = 0;
+    std::unordered_map<std::uint16_t, std::size_t> bytes;
+    auto ack = [&](std::uint32_t largest, const std::vector<mux::MuxAckRange>& ranges, std::uint64_t now) {
+        rtx.Ack(cid, largest, ranges, now, 3, 0, fast, nullptr, &bytes, nullptr, &payload, false, &released);
+        BOOST_TEST(fast.empty());
+    };
+
+    // Probe both ends. The overlap covers sequence 1 twice, but releases it once.
+    ack(15, {{0, 1}, {1, 2}, {15, 15}}, 1100);
+    BOOST_TEST(released.size() == 4u);
+    BOOST_TEST(payload == 320u);
+    BOOST_TEST(bytes.at(2) == 400u);
+    BOOST_TEST(rtx.LinkBytes(2) == 1200u);
+    BOOST_TEST(rtx.LinkBytes(9) == 0u);
+    ack(15, {{15, 15}, {0, 2}}, 1101);
+    BOOST_TEST(released.empty());
+    BOOST_TEST(bytes.empty());
+    BOOST_TEST(payload == 320u);
+
+    // Refill both ends and overlap a large range. Keep earlier releases
+    // and the original gap age.
+    BOOST_REQUIRE(rtx.Track(cid, 0, frame, 100, 1110, 1600, 2, {}, 80));
+    BOOST_REQUIRE(rtx.Track(cid, 18, frame, 100, 1111, 1600, 2, {}, 80));
+    ack(14, {{0, 0}, {4, 14}, {5, 10}}, 1200);
+    BOOST_TEST(released.size() == 12u);
+    BOOST_TEST(payload == 16u * 80u);
+    BOOST_TEST(bytes.at(2) == 1200u);
+    BOOST_TEST(rtx.CidBytes(cid) == 200u);
+    const auto* hole = rtx.Find(Buffer::Key(cid, 3));
+    const auto* tail = rtx.Find(Buffer::Key(cid, 18));
+    BOOST_REQUIRE(hole && tail);
+    BOOST_TEST(hole->gap_observed_tick == 1100u);
+    BOOST_TEST(tail->gap_observed_tick == 0u);
+    ack(UINT32_MAX, {{0, UINT32_MAX}}, 1250);
+    BOOST_TEST(released.size() == 2u);
+    BOOST_TEST(payload == 18u * 80u);
+    BOOST_TEST(rtx.size() == 0u);
+    BOOST_TEST(rtx.LinkBytes(2) == 0u);
+    BOOST_TEST(frame.use_count() == 1);
+}
+
+BOOST_AUTO_TEST_CASE(sparse_wrapped_bounds_keep_gap_detection_and_late_fast_retry) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    for (auto seq : {UINT32_MAX - 5u, UINT32_MAX, 0u, 1u, 6u, 8u, 9u, 10u})
+        BOOST_REQUIRE(rtx.Track(0, seq, make_frame(1), 10, 1000, 100, 1));
+
+    std::vector<std::uint64_t> fast;
+    rtx.Ack(0, 0, {{0, 0}}, 1001, 3, 50, fast, nullptr, nullptr, nullptr, nullptr, false);
+    const auto* gap = rtx.Find(Buffer::Key(0, UINT32_MAX - 5u));
+    BOOST_REQUIRE(gap);
+    BOOST_TEST(gap->gap_observed_tick == 1001u);
+    rtx.Ack(0, UINT32_MAX, {{UINT32_MAX, UINT32_MAX}}, 1002, 3, 50, fast,
+        nullptr, nullptr, nullptr, nullptr, false);
+    BOOST_TEST(gap->gap_observed_tick == 1001u);
+
+    // A duplicate ACK can cross the fast time threshold even if no
+    // additional key was released. Retrying twice is not allowed.
+    rtx.Ack(0, 6, {{6, 6}}, 1003, 3, 50, fast);
+    BOOST_TEST(fast.empty());
+    rtx.Ack(0, 6, {{6, 6}}, 1050, 3, 50, fast);
+    BOOST_TEST(std::count(fast.begin(), fast.end(), Buffer::Key(0, 1)) == 1);
+    BOOST_TEST(gap->gap_observed_tick == 1001u);
+    const auto n = fast.size();
+    rtx.Ack(0, 6, {{6, 6}}, 1051, 3, 50, fast);
+    BOOST_TEST(fast.size() == n);
 }
