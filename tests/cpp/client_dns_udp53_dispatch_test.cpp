@@ -22,26 +22,30 @@ public:
 
 class FakeTransport final : public dns::IDnsTunnelTransport {
 public:
+    explicit FakeTransport(bool accept) noexcept : accept_(accept) {}
+
     int sends = 0;
     bool SendDnsDatagram(
         const boost::asio::ip::udp::endpoint&,
         const boost::asio::ip::udp::endpoint&,
         const void*, int) noexcept override {
         ++sends;
-        return true;
+        return accept_;
     }
+
+private:
+    bool accept_ = true;
 };
 
 class FakePolicy final : public dns::IDnsPolicy {
 public:
-    bool accept = true;
     bool HandleQuery(
         const dns::DnsQueryContext&,
         const std::shared_ptr<const dns::DnsSessionContext>&,
         const std::shared_ptr<ppp::net::packet::IPFrame>&,
         const std::shared_ptr<ppp::net::packet::UdpFrame>&,
         const std::shared_ptr<ppp::net::packet::BufferSegment>&) noexcept override {
-        return accept;
+        return false;
     }
     void Close() noexcept override {}
 };
@@ -57,6 +61,26 @@ std::shared_ptr<ppp::net::packet::BufferSegment> MakeQuery() {
     return segment;
 }
 
+dns::DnsQueryContext MakeQueryContext() {
+    dns::DnsQueryContext context;
+    context.datagram_output = [](const auto&, const auto&, const auto&, void*, int, bool) noexcept {
+        return true;
+    };
+    context.tap = std::shared_ptr<ppp::tap::ITap>(reinterpret_cast<ppp::tap::ITap*>(1), [](auto*) {});
+    context.configuration = std::shared_ptr<ppp::configurations::AppConfiguration>(
+        reinterpret_cast<ppp::configurations::AppConfiguration*>(1), [](auto*) {});
+    context.io_context = std::make_shared<boost::asio::io_context>();
+    context.emplace_timeout = [](void*, const auto&) { return true; };
+    context.delete_timeout = [](void*) { return true; };
+    context.handle_resolver_response = [](const auto&, const auto&, const auto&, auto) {};
+    return context;
+}
+
+boost::asio::ip::udp::endpoint MakeEndpoint(const char* address, uint16_t port) {
+    boost::system::error_code ec;
+    return boost::asio::ip::udp::endpoint(boost::asio::ip::make_address(address, ec), port);
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(successful_handle_query_still_consumes_udp53) {
@@ -64,34 +88,61 @@ BOOST_AUTO_TEST_CASE(successful_handle_query_still_consumes_udp53) {
     BOOST_TEST(client::DnsUdp53ShouldConsume(true, true));
 }
 
-BOOST_AUTO_TEST_CASE(failed_handle_query_falls_back_only_when_session_can_send) {
-    BOOST_TEST(client::DnsUdp53CanTunnelFallback(true, false, true));
+BOOST_AUTO_TEST_CASE(failed_handle_query_consumes_only_when_fallback_is_accepted) {
     BOOST_TEST(client::DnsUdp53ShouldConsume(false, true));
-}
-
-BOOST_AUTO_TEST_CASE(failed_handle_query_does_not_swallow_before_dns_ready_or_after_close) {
-    BOOST_TEST(!client::DnsUdp53CanTunnelFallback(false, false, false));
-    BOOST_TEST(!client::DnsUdp53CanTunnelFallback(true, true, true));
-    BOOST_TEST(!client::DnsUdp53CanTunnelFallback(true, false, false));
     BOOST_TEST(!client::DnsUdp53ShouldConsume(false, false));
 }
 
-BOOST_AUTO_TEST_CASE(controller_handle_query_fails_when_closed_or_session_inactive) {
-    auto policy = std::make_unique<FakePolicy>();
+BOOST_AUTO_TEST_CASE(try_tunnel_fallback_accepts_successful_transport) {
     auto controller = std::make_shared<dns::DnsController>(
-        std::move(policy), std::make_shared<FakeTimers>());
-    auto transport = std::make_shared<FakeTransport>();
+        std::make_unique<FakePolicy>(), std::make_shared<FakeTimers>());
+    BOOST_REQUIRE(controller->Configure(MakeQueryContext()));
+    auto transport = std::make_shared<FakeTransport>(true);
     auto session = controller->OpenSession(transport);
     BOOST_REQUIRE(session);
+    BOOST_REQUIRE(!controller->HandleQuery(session, nullptr, nullptr, nullptr));
 
-    BOOST_TEST(!controller->HandleQuery(session, nullptr, nullptr, nullptr));
-    BOOST_TEST(client::DnsUdp53CanTunnelFallback(true, controller->IsClosed(), session->IsActive()));
+    const bool sent = controller->TryTunnelFallback(
+        session, MakeQuery(), MakeEndpoint("10.0.0.2", 5353), MakeEndpoint("10.0.0.1", 53));
+    BOOST_TEST(session->IsActive());
+    BOOST_TEST(transport->sends == 1);
+    BOOST_TEST(sent);
+    BOOST_TEST(client::DnsUdp53ShouldConsume(false, sent));
+}
+
+BOOST_AUTO_TEST_CASE(try_tunnel_fallback_rejects_unaccepted_transport) {
+    auto controller = std::make_shared<dns::DnsController>(
+        std::make_unique<FakePolicy>(), std::make_shared<FakeTimers>());
+    BOOST_REQUIRE(controller->Configure(MakeQueryContext()));
+    auto transport = std::make_shared<FakeTransport>(false);
+    auto session = controller->OpenSession(transport);
+    BOOST_REQUIRE(session);
+    BOOST_REQUIRE(!controller->HandleQuery(session, nullptr, nullptr, nullptr));
+
+    const bool sent = controller->TryTunnelFallback(
+        session, MakeQuery(), MakeEndpoint("10.0.0.2", 5353), MakeEndpoint("10.0.0.1", 53));
+    BOOST_TEST(session->IsActive());
+    BOOST_TEST(transport->sends == 1);
+    BOOST_TEST(!sent);
+    BOOST_TEST(!client::DnsUdp53ShouldConsume(false, sent));
+}
+
+BOOST_AUTO_TEST_CASE(try_tunnel_fallback_fails_after_controller_close) {
+    auto controller = std::make_shared<dns::DnsController>(
+        std::make_unique<FakePolicy>(), std::make_shared<FakeTimers>());
+    BOOST_REQUIRE(controller->Configure(MakeQueryContext()));
+    auto transport = std::make_shared<FakeTransport>(true);
+    auto session = controller->OpenSession(transport);
+    BOOST_REQUIRE(session);
 
     controller->Close();
     BOOST_TEST(controller->IsClosed());
     BOOST_TEST(!controller->HandleQuery(session, nullptr, nullptr, nullptr));
-    BOOST_TEST(!client::DnsUdp53CanTunnelFallback(
-        true, controller->IsClosed(), session && session->IsActive()));
+    const bool sent = controller->TryTunnelFallback(
+        session, MakeQuery(), MakeEndpoint("10.0.0.2", 5353), MakeEndpoint("10.0.0.1", 53));
+    BOOST_TEST(!sent);
+    BOOST_TEST(transport->sends == 0);
+    BOOST_TEST(!client::DnsUdp53ShouldConsume(false, sent));
 }
 
 BOOST_AUTO_TEST_CASE(empty_response_fallback_still_tunnels_when_session_active) {
@@ -106,13 +157,8 @@ BOOST_AUTO_TEST_CASE(empty_response_fallback_still_tunnels_when_session_active) 
             return true;
         };
 
-    const auto source = boost::asio::ip::udp::endpoint(
-        boost::asio::ip::make_address("10.0.0.2"), 5353);
-    const auto dest = boost::asio::ip::udp::endpoint(
-        boost::asio::ip::make_address("10.0.0.1"), 53);
-    dns::DnsResponseHandler::HandleWithPorts(
-        ports, MakeQuery(), source, dest, ppp::vector<ppp::Byte>{});
-
+    BOOST_TEST(dns::DnsResponseHandler::HandleWithPorts(
+        ports, MakeQuery(), MakeEndpoint("10.0.0.2", 5353), MakeEndpoint("10.0.0.1", 53),
+        ppp::vector<ppp::Byte>{}));
     BOOST_TEST(tunnel_called);
-    BOOST_TEST(client::DnsUdp53ShouldConsume(false, true));
 }

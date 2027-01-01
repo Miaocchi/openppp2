@@ -77,6 +77,11 @@ public:
         const boost::asio::ip::udp::endpoint& source,
         const boost::asio::ip::udp::endpoint& destination,
         ppp::vector<Byte> response) noexcept;
+    bool TryTunnelFallback(
+        const std::shared_ptr<const DnsSessionContext>& session,
+        const std::shared_ptr<ppp::net::packet::BufferSegment>& messages,
+        const boost::asio::ip::udp::endpoint& source,
+        const boost::asio::ip::udp::endpoint& destination) noexcept;
     void Close() noexcept;
     bool IsClosed() const noexcept;
     bool IsConfigured() const noexcept;

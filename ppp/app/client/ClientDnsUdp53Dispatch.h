@@ -5,9 +5,9 @@
  * @brief Decision helpers for client UDP/53 intercept and tunnel fallback.
  *
  * HandleQuery success consumes the query as a DNS redirect. When HandleQuery
- * fails, the original query may still be tunnelled if the DNS session can send.
- * If DNS is not ready or already closed, the dispatcher must not claim the
- * packet was handled.
+ * fails, the original query may still be tunnelled if the DNS session accepts
+ * the datagram. If DNS is not ready, already closed, or the transport rejects
+ * the send, the dispatcher must not claim the packet was handled.
  */
 
 namespace ppp {
@@ -26,12 +26,12 @@ namespace ppp {
             /**
              * @brief True when UDP/53 dispatch should report the packet as consumed.
              * @details Successful intercept always consumes. A failed intercept consumes
-             *          only when tunnel fallback can still send the original query.
+             *          only when tunnel fallback actually accepted the original query.
              */
             inline bool DnsUdp53ShouldConsume(
                 bool handle_query_succeeded,
-                bool can_tunnel_fallback) noexcept {
-                return handle_query_succeeded || can_tunnel_fallback;
+                bool tunnel_fallback_sent) noexcept {
+                return handle_query_succeeded || tunnel_fallback_sent;
             }
         }
     }

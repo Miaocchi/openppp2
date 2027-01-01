@@ -303,18 +303,20 @@ ANDROID_DNS_REDIRECT_TRACE(
                             return true;
                         }
 
-                        // HandleQuery failed. Keep the intended redirect fallback when the
-                        // DNS session can still tunnel the original query. If DNS is not
-                        // ready or already closed, do not swallow the packet as handled.
-                        const bool can_tunnel_fallback = DnsUdp53CanTunnelFallback(
-                            NULLPTR != controller,
-                            NULLPTR != controller && controller->IsClosed(),
-                            NULLPTR != session && session->IsActive());
-                        if (DnsUdp53ShouldConsume(handle_query_succeeded, can_tunnel_fallback)) {
-                            controller->HandleResolverResponse(
-                                session, messages, sourceEP, destEP, ppp::vector<Byte>{});
+                        // HandleQuery failed. Consume the query only when the DNS session
+                        // actually accepts the tunnel fallback. Parsed-frame callers ignore
+                        // this return value, so record an unsent query here.
+                        const bool tunnel_fallback_sent = NULLPTR != controller &&
+                            controller->TryTunnelFallback(session, messages, sourceEP, destEP);
+                        if (DnsUdp53ShouldConsume(handle_query_succeeded, tunnel_fallback_sent)) {
                             return true;
                         }
+                        ppp::telemetry::Count("dns.redirect.fallback_unsent", 1);
+                        ppp::telemetry::Log(Level::kInfo, "switcher",
+                            "UDP/53 fallback unsent src_port=%u dst=%s:%u",
+                            (unsigned)sourceEP.port(),
+                            destEP.address().to_string().c_str(),
+                            (unsigned)destEP.port());
                         return false;
                     }
                 }

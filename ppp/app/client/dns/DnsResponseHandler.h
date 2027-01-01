@@ -40,7 +40,7 @@ namespace ppp {
 
                 class DnsResponseHandler final {
                 public:
-                    static void HandleWithPorts(
+                    static bool HandleWithPorts(
                         const DnsResponseHandlerPorts& ports,
                         const std::shared_ptr<ppp::net::packet::BufferSegment>& messages,
                         const boost::asio::ip::udp::endpoint& sourceEP,
