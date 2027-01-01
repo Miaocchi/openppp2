@@ -85,6 +85,34 @@ void main() {
       expect((client['http-proxy'] as Map)['port'], 18080);
       expect((client['socks-proxy'] as Map)['port'], 11080);
     });
+
+    test('ignores fractional and non-finite launch-option ports', () {
+      final fractional = decodeEffective(customProfileJson, const {
+        'httpProxyPort': 65535.9,
+        'socksProxyPort': 11080.5,
+      });
+      final fractionalClient = clientOf(fractional);
+      expect((fractionalClient['http-proxy'] as Map)['port'], 18080);
+      expect((fractionalClient['socks-proxy'] as Map)['port'], 11080);
+
+      final nonFinite = decodeEffective(customProfileJson, {
+        'httpProxyPort': double.nan,
+        'socksProxyPort': double.infinity,
+      });
+      final nonFiniteClient = clientOf(nonFinite);
+      expect((nonFiniteClient['http-proxy'] as Map)['port'], 18080);
+      expect((nonFiniteClient['socks-proxy'] as Map)['port'], 11080);
+    });
+
+    test('accepts finite integral double launch-option ports', () {
+      final root = decodeEffective(customProfileJson, const {
+        'httpProxyPort': 18081.0,
+        'socksProxyPort': 11081.0,
+      });
+      final client = clientOf(root);
+      expect((client['http-proxy'] as Map)['port'], 18081);
+      expect((client['socks-proxy'] as Map)['port'], 11081);
+    });
   });
 
   group('ProfileStore.effectiveJson allowLan', () {

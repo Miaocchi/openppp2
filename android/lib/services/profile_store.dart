@@ -860,7 +860,12 @@ cdnst.net          /cloudflare/tun''';
     int? parsed;
     if (value is int) {
       parsed = value;
-    } else if (value is num) {
+    } else if (value is double) {
+      // Reject fractional or non-finite values instead of truncating them
+      // with toInt(), which would turn 65535.9 into a valid port.
+      if (!value.isFinite || value != value.truncateToDouble()) {
+        return null;
+      }
       parsed = value.toInt();
     } else if (value is String) {
       parsed = int.tryParse(value.trim());
