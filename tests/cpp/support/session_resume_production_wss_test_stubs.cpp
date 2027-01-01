@@ -82,6 +82,12 @@ namespace ppp::configurations {
 AppConfiguration::AppConfiguration() noexcept {
     tcp.connect.timeout = 5;
     tcp.connect.nexcept = 0;
+    // PathDialer applies these options before connecting, as in production.
+    tcp.cwnd = 0;
+    tcp.rwnd = 0;
+    tcp.fast_open = false;
+    tcp.turbo = false;
+    mux.intent.enabled = false;
     websocket.ssl.verify_peer = false;
     key.kf = 154543927;
     key.kh = 12;

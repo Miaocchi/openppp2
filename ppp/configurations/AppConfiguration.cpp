@@ -451,7 +451,7 @@ namespace ppp {
                         UriAuxiliary::ProtocolType protocol = UriAuxiliary::ProtocolType_PPP;
                         ppp::string parsed = UriAuxiliary::Parse(
                             url, hostname, address, path_text, port, protocol,
-                            NULLPTR, nullof<ppp::coroutines::YieldContext>(), false);
+                            nullptr, nullptr, false);
                         if (parsed.empty() || hostname.empty() || port < 1 || port > 65535) {
                             return fail(prefix + ".url is invalid");
                         }

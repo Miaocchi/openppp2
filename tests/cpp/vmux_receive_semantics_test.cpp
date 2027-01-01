@@ -148,14 +148,20 @@ struct vmux_net_test_access {
     // Only the carrier is stepped by the test. Both TCP read/write pumps,
     // TX sequencing/completions, and both receiver ordering paths are real.
     static void AttachStream(const std::shared_ptr<vmux_net>& mux,
-        const std::shared_ptr<boost::asio::ip::tcp::socket>& socket) {
+        const std::shared_ptr<boost::asio::ip::tcp::socket>& socket, bool complete = true) {
         RunOnStrandVoid(*mux, [&]() {
             mux->status_.tx_seq_ = 1;
             auto skt = std::make_shared<vmux_skt>(mux, 1);
             mux->skts_[1] = skt;
             skt->tx_socket_ = socket;
-            skt->tx_buffer_ = mux->make_byte_array(vmux_net::max_buffers_size);
-            if (!skt->connect_ok(true)) throw std::runtime_error("start stream");
+            if (complete) CompleteStream(*mux);
+        });
+    }
+
+    static void CompleteStream(vmux_net& mux) {
+        RunOnStrandVoid(mux, [&]() {
+            auto skt = mux.get_connection(1);
+            if (!skt || !skt->connect_ok(true)) throw std::runtime_error("start stream");
         });
     }
 
@@ -306,7 +312,7 @@ struct vmux_net_test_access {
     }
 
     static std::size_t PendingRtx(vmux_net& mux) {
-        return RunOnStrand(mux, [&]() { return mux.rtx_pending_.size(); });
+        return RunOnStrand(mux, [&]() { return mux.rtx_.PendingCount(); });
     }
 
     static std::size_t RtxSize(vmux_net& mux) {
@@ -423,6 +429,14 @@ struct vmux_net_test_access {
 
     static bool SendToPeerOffStrand(const std::shared_ptr<vmux_skt>& skt, const void* packet, int packet_length) {
         return skt->send_to_peer(packet, packet_length, nullptr);
+    }
+
+    static bool PostControl(vmux_net& mux, bool critical,
+        const vmux_net::PostInternalAsynchronousCallback& callback = {}) {
+        return RunOnStrand(mux, [&]() {
+            return mux.post_internal(critical ? vmux_net::cmd_syn : vmux_net::cmd_keep_alived,
+                nullptr, 0, critical ? 1 : 0, false, callback);
+        });
     }
 
     static bool PostCommand(vmux_net& mux, bool on_strand) {
@@ -660,6 +674,10 @@ struct vmux_net_test_access {
         });
     }
 
+    static std::size_t TxFlowCount(vmux_net& mux) {
+        return RunOnStrand(mux, [&]() { return mux.tx_flows_.size(); });
+    }
+
     static std::size_t TxFlowFrames(vmux_net& mux, std::uint32_t cid) {
         return RunOnStrand(mux, [&]() {
             auto it = mux.tx_flows_.find(cid);
@@ -794,8 +812,29 @@ struct vmux_net_test_access {
         });
     }
 
-    static void SetRtxWindow(vmux_net& mux, std::size_t bytes) {
-        RunOnStrandVoid(mux, [&]() { mux.rtx_cap_bytes_ = bytes; });
+    static void SetRtxWindow(vmux_net& mux, std::size_t bytes, std::size_t flow_bytes = 0) {
+        RunOnStrandVoid(mux, [&]() {
+            mux.rtx_cap_bytes_ = bytes;
+            if (flow_bytes) mux.rtx_flow_window_bytes_ = flow_bytes;
+        });
+    }
+
+    static bool ParkNext(vmux_net& mux) {
+        return RunOnStrand(mux, [&]() {
+            vmux_net::tx_packet packet;
+            return mux.drr_pop_next(packet) && mux.tx_rtx_window_hold(packet);
+        });
+    }
+
+    static bool ResumeWindow(vmux_net& mux) {
+        return RunOnStrand(mux, [&]() { return mux.drr_resume_ready(); });
+    }
+
+    static void ReleaseForDrain(vmux_net& mux, vmux_skt& skt) {
+        RunOnStrandVoid(mux, [&]() {
+            skt.status_.fin_ = true;
+            if (!mux.release_connection(skt.connection_id_, &skt, true)) throw std::runtime_error("release for drain");
+        });
     }
 
     static bool TrackSentFlow(vmux_net& mux, std::uint32_t cid, std::uint32_t dsn, int frame_len, std::uint64_t now, std::uint16_t link_id = 0) {
@@ -816,14 +855,14 @@ struct vmux_net_test_access {
     static std::size_t CollectAgedGapRetries(vmux_net& mux, std::uint64_t now) {
         return RunOnStrand(mux, [&]() {
             mux.collect_stalled_link_retries(now);
-            return mux.rtx_pending_.size();
+            return mux.rtx_.PendingCount();
         });
     }
 
     static std::size_t DrainAgedGapRetries(vmux_net& mux, std::uint64_t now) {
         return RunOnStrand(mux, [&]() {
             mux.retransmit_pending(now);
-            return mux.rtx_pending_.size();
+            return mux.rtx_.PendingCount();
         });
     }
 
@@ -1452,6 +1491,113 @@ void TestRtxWindowOnlyHardCapClosesCompatSession() {
     Require(vmux::vmux_net_test_access::IsDisposed(*mux), "hard bound still rebuilds the session");
 }
 
+// With no carrier, a premature wake cannot be hidden by an immediate
+// second park. Only first-send bytes that actually fit may become ready.
+void TestWindowCreditWakesOnlyEligibleTurns() {
+    using A = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::SetRtxWindow(*mux, 120, 64);
+    Require(A::TrackSentFlow(*mux, 1, 1, 16, 1000), "part of CID 1 flight");
+    Require(A::TrackSentFlow(*mux, 1, 2, 48, 1000), "fill CID 1 credit");
+    Require(A::TrackSentFlow(*mux, 2, 1, 56, 1000), "fill session credit");
+    A::EmplaceDataFrameSeq(*mux, 1, 3, 23); // 32 bytes with the header
+    A::EmplaceDataFrameSeq(*mux, 2, 2, 23);
+    A::EmplaceDataFrameSeq(*mux, 3, 1, 7);  // 16 bytes
+    A::EmplaceDataFrameSeq(*mux, 4, 1, 15); // 24 bytes
+    for (int i = 0; i < 4; ++i) Require(A::ParkNext(*mux), "full window parks every head");
+    Require(!A::ResumeWindow(*mux), "no timer wake without credit");
+
+    A::InjectAck(*mux, 1, 1, 1, 1100);
+    Require(A::TxActiveRingSize(*mux) == 1 && A::PopTxCid(*mux) == 3, "only the 16-byte head fits");
+    A::InjectAck(*mux, 1, 1, 1, 1110);
+    Require(!A::ResumeWindow(*mux) && A::TxActiveRingSize(*mux) == 0, "no wake on duplicate or tick");
+    A::InjectAck(*mux, 1, 2, 2, 1120);
+    Require(A::TxActiveRingSize(*mux) == 2 && A::TxFlowParked(*mux, 2), "unrelated flow stays parked");
+    Require(A::PopTxCid(*mux) == 4 && A::PopTxCid(*mux) == 1, "respect earlier shared-window waiters");
+    A::FailFlow(*mux, 2, "test_reset_local_waiter");
+    Require(A::TxDataFrames(*mux) == 0 && A::RtxBytes(*mux) == 0, "reset releases the turn and all bytes");
+    A::EmplaceDataFrameSeq(*mux, 2, 1, 1);
+    Require(A::PopTxCid(*mux) == 2 && !A::ResumeWindow(*mux), "CID reuse does not inherit a wait");
+}
+
+void TestWindowSharesReturnedBytesOnce() {
+    using A = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::SetRtxWindow(*mux, 64, 64);
+    for (std::uint32_t seq = 1; seq <= 4; ++seq) {
+        Require(A::TrackSentFlow(*mux, 9, seq, 16, 1000), "fill shared window");
+    }
+    for (std::uint32_t cid = 1; cid <= 8; ++cid) {
+        A::EmplaceDataFrameSeq(*mux, cid, 1, 7);
+        Require(A::ParkNext(*mux), "park first send");
+    }
+    A::InjectAck(*mux, 9, 1, 1, 1100);
+    Require(A::TxActiveRingSize(*mux) == 1 && A::PopTxCid(*mux) == 1,
+        "one frame of shared credit must not wake the whole backlog");
+    Require(A::TrackSentFlow(*mux, 1, 1, 16, 1101), "spend returned credit");
+    Require(!A::ResumeWindow(*mux), "no duplicate grant");
+    A::InjectAck(*mux, 9, 2, 4, 1200);
+    Require(A::TxActiveRingSize(*mux) == 3, "a batch ACK returns three frame slots");
+    for (std::uint32_t cid = 2; cid <= 4; ++cid) {
+        Require(A::PopTxCid(*mux) == cid, "share credit in wait order");
+        Require(A::TrackSentFlow(*mux, cid, 1, 16, 1201), "spend batch credit");
+    }
+    for (std::uint32_t cid = 1; cid <= 4; ++cid) A::FailFlow(*mux, cid, "fixture");
+    Require(A::ResumeWindow(*mux), "reset makes room for all remaining heads");
+    for (std::uint32_t cid = 5; cid <= 8; ++cid) {
+        Require(A::PopTxCid(*mux) == cid, "no duplicate or stranded waiter");
+    }
+    Require(A::TxDataFrames(*mux) == 0 && !A::ResumeWindow(*mux), "drained shared credit queue");
+}
+
+void TestCtrlOverflowSettlesWaiter(bool evict) {
+    using A = vmux::vmux_net_test_access;
+    std::vector<bool> results;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    const auto notify = [&](bool ok) { results.push_back(ok); };
+    if (evict) Require(A::PostControl(*mux, false, notify), "post replaceable heartbeat");
+    for (int i = evict ? 1 : 0; i < PPP_MUX_TX_CTRL_MAX_FRAMES; ++i) {
+        Require(A::PostControl(*mux, true), "fill queue with critical control frames");
+    }
+    Require(results.empty(), "pending heartbeat was not completed early");
+    const bool accepted = evict ? A::PostControl(*mux, true) : A::PostControl(*mux, true, notify);
+    Require(accepted == evict, "admission preserves critical frames");
+    Require(A::CtrlQueueSize(*mux) == PPP_MUX_TX_CTRL_MAX_FRAMES, "queue stays bounded");
+    Require(results == std::vector<bool>{false}, "settle the evicted or rejected control frame once");
+}
+
+void TestWindowPromotionAndTerminalDrain() {
+    using A = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::SetRtxWindow(*mux, 64, 64);
+    Require(A::TrackSentFlow(*mux, 1, 1, 20, 1000), "first DSN");
+    Require(A::TrackSentFlow(*mux, 1, 2, 30, 1000), "second DSN");
+    Require(A::TrackSentFlow(*mux, 2, 1, 14, 1000), "fill the remaining session credit");
+    A::EmplaceDataFrameSeq(*mux, 1, 3, 21); // needs 30 bytes
+    A::EmplaceDataFrameSeq(*mux, 4, 1, 15);
+    Require(A::ParkNext(*mux) && A::ParkNext(*mux), "park in different windows");
+    A::InjectAck(*mux, 1, 1, 1, 1100); // CID 1 has 34 free; the session only 20.
+    Require(A::TxFlowParked(*mux, 1) && !A::ResumeWindow(*mux), "CID must wait for shared credit too");
+    A::FailFlow(*mux, 4, "test_reset_session_waiter");
+    A::FailFlow(*mux, 2, "test_reset_releases_credit");
+    Require(A::ResumeWindow(*mux) && A::PopTxCid(*mux) == 1, "reset returns credit without an ACK");
+    Require(!A::ResumeWindow(*mux), "resume a turn at most once");
+
+    auto skt = A::InstallQueueOnlySkt(mux, 1);
+    A::EmplaceDataFrameSeq(*mux, 1, 4, 32);
+    Require(A::ParkNext(*mux), "last numbered data waits for CID credit");
+    A::ReleaseForDrain(*mux, *skt);
+    Require(A::ResumeWindow(*mux) && A::PopTxCid(*mux) == 1, "terminal release cannot strand the last PUSH");
+    Require(A::TxDataFrames(*mux) == 0 && A::RtxBytes(*mux) == 0, "terminal drain clean");
+}
+
 void TestRtxFlowWindowParksOnlyThatFlow() {
     // flow_v2: a flow over its per-flow window is parked; other flows keep
     // sending, and the flow's ACK resumes it.
@@ -1609,6 +1755,59 @@ void TestCtrlSendFailureKeepsFrameAndSession() {
     Require(vmux::vmux_net_test_access::CtrlQueueSize(*mux) == 1, "control frame kept for the next carrier");
     Require(!vmux::vmux_net_test_access::IsDisposed(*mux), "session stays up");
     vmux::vmux_net_test_access::ClearTxQueue(*mux);
+}
+
+// Acceleration is unordered in flow_v2. A fresh XON must neither start
+// reading before SYN-ACK nor bypass a PUSH still awaiting its completion.
+void TestXonHonorsReadBarrier(bool before_handshake) {
+    using tcp = boost::asio::ip::tcp;
+    using Access = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    Access::ConfigureFlowV2(*mux, 65536, 1000);
+    auto& io = *mux->get_context();
+    tcp::acceptor listener(io, {boost::asio::ip::address_v4::loopback(), 0});
+    tcp::socket app(io);
+    app.connect(listener.local_endpoint());
+    app.set_option(tcp::no_delay(true));
+    auto relay = std::make_shared<tcp::socket>(io);
+    listener.accept(*relay);
+    Access::AttachStream(mux, relay, !before_handshake);
+    auto signal = [&](bool on, int version) {
+        Require(Access::InjectAcceleration(*mux, 1, on, version, 18000 + version), "flow control accepted");
+    };
+    auto poll = [&]() { io.restart(); io.poll(); };
+    const auto receive = [&](char expected) {
+        auto f = Access::TakeFrame(*mux);
+        Require(!f.fin && f.length > 0 && f.buffer.get()[f.length - 1] == expected, "one ordered PUSH per read");
+    };
+
+    if (before_handshake) {
+        signal(true, 1);
+        signal(false, 2);
+        signal(true, 1); // stale XON
+        boost::asio::write(app, boost::asio::buffer("A", 1));
+        poll();
+        Require(Access::SktCount(*mux) == 1 && Access::TxDataFrames(*mux) == 0, "no read before SYN-ACK");
+        Access::CompleteStream(*mux);
+        poll();
+        Require(Access::TxDataFrames(*mux) == 0, "XOFF survives SYN-ACK");
+        signal(true, 3);
+        receive('A');
+    } else {
+        boost::asio::write(app, boost::asio::buffer("A", 1));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!Access::TxDataFrames(*mux) && std::chrono::steady_clock::now() < deadline) poll();
+        Require(Access::TxDataFrames(*mux) == 1, "first PUSH awaiting carrier completion");
+        boost::asio::write(app, boost::asio::buffer("B", 1));
+        signal(false, 1);
+        signal(true, 2);
+        signal(true, 3);
+        poll();
+        Require(Access::TxDataFrames(*mux) == 1, "XON must not bypass deferred completion");
+        receive('A');
+        receive('B');
+    }
+    Require(Access::TxDataFrames(*mux) == 0, "all reads completed exactly once");
 }
 
 void TestStaleXonDoesNotOverrideNewerXoff() {
@@ -1856,6 +2055,30 @@ void TestDrrInteractiveProbePreservesTurns() {
     }
     for (std::uint32_t cid = 1; cid <= 3; ++cid) {
         Require(Access::PopTxCid(*mux) == cid, "filtered probes preserve ordinary DRR order");
+    }
+}
+
+void TestTerminalTurnReclaimedAfterRefusedWrite() {
+    using A = vmux::vmux_net_test_access;
+    for (const bool flow_v2 : {false, true}) {
+        auto mux = MakeMux();
+        if (flow_v2) {
+            A::ConfigureFlowV2(*mux, 65536, 1000);
+            A::EnableFlowReliability(*mux);
+        } else {
+            A::EnableCompatReliability(*mux, false);
+        }
+        for (std::uint32_t cid = 1; cid <= 64; ++cid) {
+            auto skt = A::InstallQueueOnlySkt(mux, cid);
+            Require(A::PostPush(*mux, cid, 16), "queue PUSH before terminal FIN");
+            A::RunOnStrandVoid(*mux, [&]() { skt->close(); });
+            DrainContext(mux);
+            Require(A::TxFlowFrames(*mux, cid) == 2, "last PUSH and FIN survive socket release");
+            Require(A::PopTxCid(*mux) == cid, "drain PUSH");
+            Require(A::DrrPeekNextCid(*mux) == cid, "refused FIN is requeued");
+            Require(A::TxDataFrames(*mux) == 1 && A::PopTxCid(*mux) == cid, "drain FIN once");
+            Require(A::TxFlowCount(*mux) == 0, "a drained FIN must not leak an empty scheduler context");
+        }
     }
 }
 
@@ -2509,6 +2732,90 @@ void TestShortFrameUsesResidualCreditWithoutStarvingBulk() {
     run(false, true, true);
     run(false, false, true);
     run(true, true, true);
+}
+
+// A reset can outlive its socket by hours on a multiplexed session. A
+// removed DRR turn no longer has a carrier that can complete its PUSH.
+void TestFlowResetCompletesDroppedPosts() {
+    using A = vmux::vmux_net_test_access;
+    std::vector<bool> failed, other;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::SetRtxWindow(*mux, 64, 32);
+    Require(A::TrackSentFlow(*mux, 7, 9, 32, 1000), "fill local window");
+    auto held = std::make_shared<int>(7);
+    std::weak_ptr<int> lifetime(held);
+    for (int i = 0; i != 3; ++i) {
+        Require(A::PostPush(*mux, 7, 16, [&, held](bool ok) { failed.push_back(ok); }),
+            "coupled PUSH on blocked flow");
+    }
+    held.reset();
+    if (!A::TxFlowParked(*mux, 7)) Require(A::ParkNext(*mux), "park blocked PUSH");
+    Require(A::PostPush(*mux, 8, 16, [&](bool ok) { other.push_back(ok); }), "unrelated coupled PUSH");
+    Require(!lifetime.expired() && failed.empty() && other.empty(), "no premature completion");
+    A::FailFlow(*mux, 7, "test_parked_reset");
+    Require(failed == std::vector<bool>(3, false) && lifetime.expired(),
+        "reset fails and releases every unsent callback, without waiting for session close");
+    Require(other.empty() && A::TxDataFrames(*mux) == 1, "another CID keeps its turn and callback");
+    A::FailFlow(*mux, 7, "test_duplicate_reset");
+    A::FailFlow(*mux, 8, "test_ready_reset");
+    Require(failed.size() == 3 && other == std::vector<bool>{false}, "each waiter fails exactly once");
+}
+
+// CID and DSN may both be reused before a stalled local write returns.
+// An old completion must not consume the replacement's peer-ACK slot.
+void TestLateWriteDoesNotEraseNewFlowCompletion(bool ack_before_reset) {
+    using A = vmux::vmux_net_test_access;
+    std::vector<bool> old_results, new_results;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    const auto attach = [&](std::uint16_t id) {
+        auto link = A::MakeDeadLink(true);
+        auto carrier = std::make_shared<SchedulerTestTransport>();
+        auto wire = std::make_shared<CaptureTransmission>(
+            mux->get_context(), mux->get_strand(), mux->AppConfiguration);
+        wire->hold_write = true;
+        carrier->transmission = wire;
+        link->connection = carrier;
+        link->id_ = id;
+        A::AttachLink(*mux, link);
+        return std::make_pair(link, wire);
+    };
+    constexpr std::uint32_t cid = 7;
+    const auto ack = [&]() {
+        A::InjectAck(*mux, cid, 1, 1, ppp::threading::Executors::GetTickCount());
+    };
+    auto [first, prior] = attach(1);
+    A::InstallQueueOnlySkt(mux, cid);
+    Require(A::PostPush(*mux, cid, 128, [&](bool ok) { old_results.push_back(ok); }), "original PUSH");
+    DrainContext(mux);
+    Require(prior->pending_write && old_results.empty(), "initial carrier stalled");
+    if (ack_before_reset) ack();
+    A::FailFlow(*mux, cid, "test_inflight_reset");
+    DrainContext(mux);
+    const bool reset_completed = old_results == std::vector<bool>{ack_before_reset};
+    first->drain_.BeginRetire();
+    A::WithdrawLink(*mux, first);
+    auto next = attach(2).second;
+    A::InstallQueueOnlySkt(mux, cid);
+    Require(A::PostPush(*mux, cid, 128, [&](bool ok) { new_results.push_back(ok); }), "new DSN 1");
+    DrainContext(mux);
+    Require(next->pending_write && new_results.empty(), "replacement write still pending");
+    auto late = std::move(prior->pending_write);
+    A::RunOnStrandVoid(*mux, [&]() { late(true); });
+    DrainContext(mux);
+    ack();
+    const bool ack_completed = new_results == std::vector<bool>{true};
+    auto finish = std::move(next->pending_write);
+    A::RunOnStrandVoid(*mux, [&]() { finish(true); });
+    A::FailFlow(*mux, cid, "test_cleanup");
+    DrainContext(mux);
+    Require(reset_completed, "reset settles an unacknowledged in-flight PUSH immediately");
+    Require(ack_completed, "late write must not steal ACK completion from a reused CID and DSN");
+    Require(old_results == std::vector<bool>{ack_before_reset} && new_results.size() == 1,
+        "late writes cannot complete either PUSH twice");
 }
 
 void TestReliableFlowWriteFailurePreservesRetainedPayload() {
@@ -3297,6 +3604,10 @@ int main(int argc, char** argv) {
             TestTxFlowDrrSendsFrameLargerThanQuantumImmediately();
             TestRtxWindowHoldsFrameUntilAck();
             TestRtxFlowWindowParksOnlyThatFlow();
+            TestWindowCreditWakesOnlyEligibleTurns();
+            TestWindowPromotionAndTerminalDrain();
+            TestWindowSharesReturnedBytesOnce();
+            TestTerminalTurnReclaimedAfterRefusedWrite();
             std::cout << "vmux_drr_backpressure_test: ok" << std::endl;
             return 0;
         }
@@ -3380,6 +3691,9 @@ int main(int argc, char** argv) {
         TestShortFrameUsesResidualCreditWithoutStarvingBulk();
         TestIntentBandwidthKeepsEligibleCustomAndLastRoutes();
         TestIntentBandwidthFallbackReservesPrimaryLatencyPath();
+        TestFlowResetCompletesDroppedPosts();
+        TestLateWriteDoesNotEraseNewFlowCompletion(false);
+        TestLateWriteDoesNotEraseNewFlowCompletion(true);
         TestReliableFlowWriteFailurePreservesRetainedPayload();
         TestBulkRepairDoesNotBlockInteractiveFlow();
         TestIntentCarrierRecoveryAndDuplicateDelivery();
@@ -3389,6 +3703,10 @@ int main(int argc, char** argv) {
         TestRtxWindowHoldsFrameUntilAck();
         TestRtxWindowOnlyHardCapClosesCompatSession();
         TestRtxFlowWindowParksOnlyThatFlow();
+        TestWindowCreditWakesOnlyEligibleTurns();
+        TestWindowPromotionAndTerminalDrain();
+        TestWindowSharesReturnedBytesOnce();
+        TestTerminalTurnReclaimedAfterRefusedWrite();
         TestCompatAckFramesBypassParkedData();
         TestUnknownCidDoesNotGrowFlowsUnbounded();
         TestInitiatorOpenBarrierBlocksPush();
@@ -3396,8 +3714,12 @@ int main(int argc, char** argv) {
         TestDroppedFlowFrameDoesNotReleasePeerSendCredit();
         TestMaxOpenFlowsEnforced();
         TestCtrlBudgetDoesNotDrainAll();
+        TestCtrlOverflowSettlesWaiter(false);
+        TestCtrlOverflowSettlesWaiter(true);
         TestCtrlSendFailureKeepsFrameAndSession();
         TestStaleXonDoesNotOverrideNewerXoff();
+        TestXonHonorsReadBarrier(true);
+        TestXonHonorsReadBarrier(false);
         TestCompatSequenceFollowsSendOrder();
         TestFlowReorderCountersStayInStep();
         TestIdleCarriersTakeTurns();

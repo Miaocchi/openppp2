@@ -60,16 +60,15 @@ namespace ppp {
          * @param resolver Whether DNS fallback resolution is allowed.
          * @return Parsed or resolved endpoint.
          */
-        static ppp::net::IPEndPoint UriAuxiliary_ResolveEndPoint(const ppp::string& host_string, const ppp::string& address_string, int port_number, ppp::coroutines::YieldContext& y, bool resolver) noexcept {
+        static ppp::net::IPEndPoint UriAuxiliary_ResolveEndPoint(const ppp::string& host_string, const ppp::string& address_string, int port_number, ppp::coroutines::YieldContext* y, bool resolver) noexcept {
             ppp::net::IPEndPoint remoteEP(ppp::net::IPEndPoint::NoneAddress, port_number);
             if (address_string.empty()) {
                 boost::system::error_code ec;
                 boost::asio::ip::address address = StringToAddress(host_string.data(), ec);
                 if (ec && resolver) {
                     ppp::telemetry::Log(ppp::telemetry::Level::kDebug, "uri", "dns resolve start host=%s port=%d", host_string.c_str(), port_number);
-                    ppp::coroutines::YieldContext* co = y.GetPtr();
-                    if (co) {
-                        remoteEP = UriAuxiliary_ResolveEndPointWithBoost(host_string, port_number, y);
+                    if (y) {
+                        remoteEP = UriAuxiliary_ResolveEndPointWithBoost(host_string, port_number, *y);
                     }
                     else {
                         remoteEP = ppp::net::Ipep::GetEndPoint(host_string, port_number, true);
@@ -156,6 +155,19 @@ namespace ppp {
             ProtocolType&                                                   protocol,
             ppp::string*                                                    abs,
             YieldContext&                                                   y,
+            bool                                                            resolver) noexcept {
+            return Parse(url, hostname, address, path, port, protocol, abs, &y, resolver);
+        }
+
+        ppp::string UriAuxiliary::Parse(
+            const ppp::string&                                              url,
+            ppp::string&                                                    hostname,
+            ppp::string&                                                    address,
+            ppp::string&                                                    path,
+            int&                                                            port,
+            ProtocolType&                                                   protocol,
+            ppp::string*                                                    abs,
+            YieldContext*                                                   y,
             bool                                                            resolver) noexcept {
 
             using ppp::net::IPEndPoint;

@@ -105,6 +105,19 @@ namespace ppp {
                 ppp::string*                            abs,
                 YieldContext&                           y,
                 bool                                    resolver) noexcept;
+
+            // A null context selects synchronous resolution, or no lookup at
+            // all when resolver is false. Never bind a reference to null.
+            static ppp::string                          Parse(
+                const ppp::string&                      url,
+                ppp::string&                            hostname,
+                ppp::string&                            address,
+                ppp::string&                            path,
+                int&                                    port,
+                ProtocolType&                           protocol,
+                ppp::string*                            abs,
+                YieldContext*                           y,
+                bool                                    resolver) noexcept;
         };
     }
 }

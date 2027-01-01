@@ -1317,12 +1317,24 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
         {
             std::lock_guard<std::mutex> scope(tx_completion_mutex_);
-            pending_tx_completions_.erase(completion);
+            // ACK, reset or close may already own this callback. In particular
+            // the same (CID, DSN) can now name a different write.
+            if (!pending_tx_completions_.erase(completion)) return;
             if (completion->retained_payload_key != 0) {
-                pending_payload_tx_completions_.erase(completion->retained_payload_key);
+                auto it = pending_payload_tx_completions_.find(completion->retained_payload_key);
+                if (it != pending_payload_tx_completions_.end() && it->second == completion) {
+                    pending_payload_tx_completions_.erase(it);
+                }
             }
         }
         completion->Finish(successed);
+    }
+
+    void vmux_net::detach_payload_locked(uint64_t key, tx_completion_list* completions) noexcept {
+        auto retained = pending_payload_tx_completions_.extract(key);
+        if (retained.empty() || !completions) return;
+        pending_tx_completions_.erase(retained.mapped());
+        completions->emplace_back(std::move(retained.mapped()));
     }
 
     void vmux_net::finish_tx_completions(tx_completion_list& completions, bool successed) noexcept {
@@ -1435,7 +1447,6 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 reliability_timer_.reset();
             }
             rtx_.Clear();
-            rtx_pending_.clear();
             ack_trackers_.clear();
             ack_pending_cids_.clear();
             ack_partial_pending_ = false;
@@ -2131,7 +2142,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             fx.active = true;
             fx.deficit = 0;
             fx.quantum_due = true;
-            active_tx_flows_.emplace_back(connection_id);
+            fx.turn = active_tx_flows_.emplace(active_tx_flows_.end(), connection_id);
         }
         return true;
     }
@@ -2139,12 +2150,14 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
     void vmux_net::clear_flow_tx() noexcept {
         tx_flows_.clear();
         active_tx_flows_.clear();
-        tx_rtx_parked_flows_.clear();
+        tx_flow_waiters_.clear();
+        tx_session_waiters_.clear();
+        tx_min_wait_bytes_ = SIZE_MAX;
         tx_data_frames_ = 0;
         tx_data_bytes_total_ = 0;
     }
 
-    void vmux_net::drr_requeue_front(tx_packet&& packet) noexcept {
+    vmux_net::flow_tx_context& vmux_net::drr_requeue_front(tx_packet&& packet) noexcept {
         const uint32_t cid = peek_connection_id(packet.buffer, packet.length);
         flow_tx_context& fx = tx_flows_[cid];
         const size_t nbytes = packet.length > 0 ? (size_t)packet.length : 0;
@@ -2158,63 +2171,115 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         if (!fx.active) {
             fx.active = true;
             // Do not reset deficit — preserve remaining credit for this round.
-            active_tx_flows_.emplace_front(cid);
+            fx.turn = active_tx_flows_.emplace(active_tx_flows_.begin(), cid);
+        }
+        return fx;
+    }
+
+    void vmux_net::drr_park_front(tx_packet&& packet, TxWindow reason) noexcept {
+        auto& fx = drr_requeue_front(std::move(packet));
+        if (fx.wait != TxWindow::Send) return;
+
+        // One stable node follows a flow across the ready and wait lists.
+        auto& parked = reason == TxWindow::HoldFlow ? tx_flow_waiters_ : tx_session_waiters_;
+        parked.splice(parked.end(), active_tx_flows_, fx.turn);
+        fx.wait = reason;
+        if (reason == TxWindow::HoldSession) {
+            tx_min_wait_bytes_ = std::min(tx_min_wait_bytes_, static_cast<size_t>(fx.queue.front().length));
         }
     }
 
-    void vmux_net::drr_park_front(tx_packet&& packet) noexcept {
-        const uint32_t cid = peek_connection_id(packet.buffer, packet.length);
-        drr_requeue_front(std::move(packet));
+    void vmux_net::drr_offer_flow_credit(uint32_t cid) noexcept {
+        if (tx_flow_waiters_.empty()) return;
+        auto it = tx_flows_.find(cid);
+        if (it == tx_flows_.end() || it->second.wait != TxWindow::HoldFlow) return;
+        auto& fx = it->second;
+        const auto length = static_cast<size_t>(fx.queue.front().length);
+        if (!ppp::app::mux::MuxTxFitsWindow(rtx_.CidBytes(cid), length, rtx_flow_window_bytes_)) return;
 
-        // The pop kept this turn at the front or rotated it to the back;
-        // requeue restored a drained turn at the front. Move that node rather
-        // than scanning the entire ring for every flow on a full window.
-        auto& ring = active_tx_flows_;
-        flow_tx_context& fx = tx_flows_[cid];
-        if (!fx.rtx_parked && !ring.empty() && (ring.front() == cid || ring.back() == cid)) {
-            auto node = ring.front() == cid ? ring.begin() : std::prev(ring.end());
-            tx_rtx_parked_flows_.splice(tx_rtx_parked_flows_.end(), ring, node);
-        }
-        else {
-            // Defensive fallback for a stale or already parked turn.
-            ring.remove(cid);
-            if (!fx.rtx_parked) tx_rtx_parked_flows_.emplace_back(cid);
-        }
-        fx.rtx_parked = true; // stays active so new frames queue behind the held head
+        // The held head is still a first send. Passing the flow check does
+        // not guarantee shared credit; recheck that once per ACK packet.
+        tx_session_waiters_.splice(tx_session_waiters_.end(), tx_flow_waiters_, fx.turn);
+        fx.wait = TxWindow::HoldSession;
+        tx_min_wait_bytes_ = std::min(tx_min_wait_bytes_, length);
     }
 
-    bool vmux_net::drr_unpark_all() noexcept {
-        if (tx_rtx_parked_flows_.empty()) {
-            return false;
-        }
+    bool vmux_net::drr_resume_ready(bool allow_bypass) noexcept {
+        auto& waiters = tx_session_waiters_;
+        auto inflight = rtx_.bytes();
+        if (waiters.empty() ||
+            !ppp::app::mux::MuxTxFitsWindow(inflight, tx_min_wait_bytes_, rtx_cap_bytes_)) return false;
 
-        auto& parked = tx_rtx_parked_flows_;
-        for (auto node = parked.begin(); node != parked.end();) {
+        // Normally only wake enough heads to spend this ACK's credit once.
+        // A blocked carrier or pending repair may need a different eligible
+        // flow, so an explicit bypass can offer all heads that fit individually.
+        // The real send path always checks both windows again.
+        const bool budgeted = !allow_bypass && ordering_mode_ == ordering_flow_v2 && rtx_cap_bytes_ != 0;
+        const auto minimum = tx_min_wait_bytes_;
+        bool resumed = false;
+        tx_min_wait_bytes_ = SIZE_MAX;
+        for (auto next = waiters.begin(); next != waiters.end();) {
+            auto node = next++;
             auto it = tx_flows_.find(*node);
-            if (it == tx_flows_.end() || !it->second.rtx_parked) {
-                node = parked.erase(node); // Flow failed / re-created since it was parked.
+            if (it == tx_flows_.end() || it->second.wait != TxWindow::HoldSession ||
+                it->second.turn != node) {
+                waiters.erase(node);
                 continue;
             }
-
-            flow_tx_context& fx = it->second;
-            fx.rtx_parked = false;
+            auto& fx = it->second;
             if (fx.queue.empty()) {
-                fx.active = false;
-                fx.deficit = 0;
-                fx.quantum_due = true;
-                node = parked.erase(node);
+                waiters.erase(node);
+                tx_flows_.erase(it);
+                continue;
             }
-            else {
-                ++node;
+            const auto length = static_cast<size_t>(fx.queue.front().length);
+            if (!ppp::app::mux::MuxTxFitsWindow(inflight, length, rtx_cap_bytes_)) {
+                tx_min_wait_bytes_ = std::min(tx_min_wait_bytes_, length);
+                continue;
+            }
+            fx.wait = TxWindow::Send;
+            active_tx_flows_.splice(active_tx_flows_.end(), waiters, node);
+            resumed = true;
+            if (budgeted && next != waiters.end()) {
+                inflight += length; // Fits above, including a single oversize frame on an empty window.
+                if (!ppp::app::mux::MuxTxFitsWindow(inflight, minimum, rtx_cap_bytes_)) {
+                    tx_min_wait_bytes_ = minimum; // Still a lower bound for the unvisited suffix.
+                    break;
+                }
             }
         }
-        active_tx_flows_.splice(active_tx_flows_.end(), parked);
-        return true;
+        return resumed;
     }
 
     bool vmux_net::tx_flow_parked(uint32_t connection_id) const noexcept {
         auto it = tx_flows_.find(connection_id);
-        return it != tx_flows_.end() && it->second.rtx_parked;
+        return it != tx_flows_.end() && it->second.wait != TxWindow::Send;
+    }
+
+    void vmux_net::drop_flow_tx(uint32_t cid) noexcept {
+        auto it = tx_flows_.find(cid);
+        if (it == tx_flows_.end()) return;
+
+        const auto& fx = it->second;
+        tx_data_frames_ -= std::min(tx_data_frames_, fx.queue.size());
+        tx_data_bytes_total_ -= std::min(tx_data_bytes_total_, fx.bytes);
+        if (fx.wait == TxWindow::HoldFlow) {
+            tx_flow_waiters_.erase(fx.turn);
+        }
+        else if (fx.wait == TxWindow::HoldSession) {
+            tx_session_waiters_.erase(fx.turn);
+            // A stale minimum is conservative until the next credit check.
+            if (tx_session_waiters_.empty()) tx_min_wait_bytes_ = SIZE_MAX;
+        }
+        else if (fx.active) {
+            active_tx_flows_.erase(fx.turn);
+        }
+        // A dropped PUSH will never reach a carrier. Unlink the entire turn
+        // before calling back: a waiter may re-enter the mux or reuse the CID.
+        auto dropped = tx_flows_.extract(it);
+        for (const auto& packet : dropped.mapped().queue) {
+            finish_tx_completion(packet.completion, false);
+        }
     }
 
     bool vmux_net::drr_pop_next(tx_packet& out, bool interactive_only) noexcept {
@@ -2260,10 +2325,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     head.length <= 4096 && head.buffer &&
                     reinterpret_cast<const vmux_hdr*>(head.buffer.get())->cmd == cmd_push &&
                     flow_intent(cid) != ppp::app::mux::TcpIntent::Bandwidth;
-                const bool repair_in_this_flow = interactive &&
-                    std::any_of(rtx_pending_.begin(), rtx_pending_.end(), [cid](uint64_t key) {
-                        return ppp::app::mux::MuxRetransmitBuffer::KeyCid(key) == cid;
-                    });
+                const bool repair_in_this_flow = interactive && rtx_.HasPendingRetry(cid);
                 if (!interactive || repair_in_this_flow) {
                     ring.splice(ring.end(), ring, ring.begin());
                     continue;
@@ -2326,7 +2388,13 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 fx.deficit = 0;
                 fx.quantum_due = true;
                 fx.visit_count = 0;
-                // Leave empty context; cleaned on next miss or finalize.
+                // A locally closed socket can be gone before the terminal
+                // FIN drains. There will be no later release for its empty
+                // queue. A refused write re-creates the turn on requeue.
+                if (out.buffer && out.length >= static_cast<int>(sizeof(vmux_hdr)) &&
+                    reinterpret_cast<const vmux_hdr*>(out.buffer.get())->cmd == cmd_fin) {
+                    tx_flows_.erase(it);
+                }
             }
             else if (fx.queue.front().length > 0 &&
                 fx.deficit < static_cast<int64_t>(fx.queue.front().length)) {
@@ -2867,7 +2935,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     ppp::telemetry::Gauge("mux.tx.free_links", static_cast<int64_t>(tx_links_.size()));
                     ppp::telemetry::Gauge("mux.link.inflight", static_cast<int64_t>(link_inflight));
                     ppp::telemetry::Gauge("mux.tx.ctrl.depth", static_cast<int64_t>(tx_ctrl_queue_.size()));
-                    ppp::telemetry::Gauge("mux.tx.rtx_parked", static_cast<int64_t>(tx_rtx_parked_flows_.size()));
+                    ppp::telemetry::Gauge("mux.tx.rtx_parked", static_cast<int64_t>(tx_flow_waiters_.size() + tx_session_waiters_.size()));
                     ppp::telemetry::Gauge("mux.rtx.bytes", static_cast<int64_t>(rtx_.bytes()));
                 }
             });
@@ -3434,32 +3502,8 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             flows_.erase(fit);
         }
         tx_flow_seq_.erase(connection_id);
-        release_flow_reliability_state(connection_id);
-
-        // Drop any remaining TX frames for this cid so a failed flow does not
-        // keep consuming DRR send budget or retain memory in the TX queue.
-        auto txit = tx_flows_.find(connection_id);
-        if (txit != tx_flows_.end()) {
-            if (tx_data_frames_ >= txit->second.queue.size()) {
-                tx_data_frames_ -= txit->second.queue.size();
-            }
-            else {
-                tx_data_frames_ = 0;
-            }
-            if (txit->second.bytes <= tx_data_bytes_total_) {
-                tx_data_bytes_total_ -= txit->second.bytes;
-            }
-            else {
-                tx_data_bytes_total_ = 0;
-            }
-            if (txit->second.active) {
-                active_tx_flows_.remove(connection_id);
-            }
-            if (txit->second.rtx_parked) {
-                tx_rtx_parked_flows_.remove(connection_id);
-            }
-            tx_flows_.erase(txit);
-        }
+        tx_completion_list abandoned;
+        release_flow_reliability_state(connection_id, &abandoned);
 
         // A reset flow no longer holds reorder bytes; release backpressure if
         // that brought the budgets back under their resume mark.
@@ -3474,6 +3518,8 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             skt->status_.fin_ = true;
             skt->close();
         }
+        drop_flow_tx(connection_id);
+        finish_tx_completions(abandoned, false);
     }
 
     /**
@@ -4079,26 +4125,26 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         std::unordered_map<uint16_t, ppp::app::mux::MuxAckDelivery> ack_deliveries;
         std::unordered_map<uint16_t, ppp::app::mux::MuxAckDelivery> block_deliveries;
         tx_completion_list acknowledged_completions;
+        // Reuse capacity across flow blocks, never across packets. Ack replaces
+        // the released keys but appends to the fast-retransmit candidate list.
+        std::vector<uint64_t> acknowledged;
+        std::vector<uint64_t> candidates;
         for (const ppp::app::mux::MuxAckBlock& block : blocks) {
             const uint32_t key_cid = (ordering_mode_ == ordering_compat) ? 0u : block.connection_id;
-            std::vector<uint64_t> candidates;
+            candidates.clear();
             uint16_t ack_link_id = 0;
             // Heterogeneous RTT can create DSN gaps without loss.
             const uint64_t fast_time_threshold = srtt_ms_ != 0
                 ? std::max<uint64_t>(srtt_ms_ / 4, 1) : 0;
-            std::vector<uint64_t> acknowledged;
             const uint64_t sample = rtx_.Ack(key_cid, block.largest, block.ranges, now,
                 (uint32_t)PPP_MUX_FAST_RETX_THRESHOLD, fast_time_threshold, candidates,
                 &ack_link_id, nullptr, &block_deliveries, &pool_acked_payload_bytes_, rtx_fast_on_,
                 ordering_mode_ == ordering_flow_v2 ? &acknowledged : nullptr);
             if (!acknowledged.empty()) {
+                drr_offer_flow_credit(key_cid);
                 std::lock_guard<std::mutex> scope(tx_completion_mutex_);
                 for (const auto key : acknowledged) {
-                    auto retained = pending_payload_tx_completions_.extract(key);
-                    if (!retained.empty()) {
-                        pending_tx_completions_.erase(retained.mapped());
-                        acknowledged_completions.emplace_back(std::move(retained.mapped()));
-                    }
+                    detach_payload_locked(key, &acknowledged_completions);
                 }
             }
             if (auto skt = get_connection(key_cid); skt && skt->local_fin_sent_) {
@@ -4127,7 +4173,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             // reordering is not loss on reliable carriers).
             if (rtx_fast_on_) {
                 for (uint64_t key : candidates) {
-                    rtx_.QueueRetry(key, rtx_pending_, "fast");
+                    rtx_.QueueRetry(key, "fast");
                 }
                 if (!candidates.empty()) {
                     ppp::telemetry::Count("mux.rtx.fast", (int64_t)candidates.size());
@@ -4170,15 +4216,15 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             if (link) update_link_pacing(*link, now);
         }
 
-        if (!rtx_pending_.empty()) {
+        if (rtx_.PendingCount() != 0) {
             retransmit_pending(now);
         }
 
         // An ACK returns both session-window and adaptive carrier credit.
         if (rtx_.bytes() < rtx_bytes_before) {
-            const bool unparked = drr_unpark_all();
+            const bool unparked = drr_resume_ready();
             if (unparked) ppp::telemetry::Count("mux.tx.rtx_window.resume", 1);
-            if (unparked || (tx_data_frames_ != 0 &&
+            if (unparked || ((!active_tx_flows_.empty() || !tx_ctrl_queue_.empty()) &&
                 multipath_scheduler_policy_.load(std::memory_order_acquire) == 0)) {
                 process_tx_all_packets();
             }
@@ -4250,7 +4296,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
         ppp::telemetry::Count(admit == ppp::app::mux::MuxTxAdmit::HoldFlow
             ? "mux.tx.rtx_window.hold_flow" : "mux.tx.rtx_window.hold", 1);
-        drr_park_front(std::move(packet));
+        drr_park_front(std::move(packet), admit);
         return true;
     }
 
@@ -4346,32 +4392,28 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         // Once a carrier stops delivering, every
         // unacked frame last written to it is re-sent on the survivors with its
         // original sequence (the receiver deduplicates anything that did land).
-        const size_t before = rtx_pending_.size();
-        rtx_.TakeLinkInflight(linklayer->id_, rtx_pending_);
-        const size_t added = rtx_pending_.size() - before;
+        const size_t before = rtx_.PendingCount();
+        rtx_.TakeLinkInflight(linklayer->id_);
+        const size_t added = rtx_.PendingCount() - before;
         if (added > 0) {
             ppp::telemetry::Count("mux.rtx.reinject", (int64_t)added);
         }
         // A fast retry may have queued this frame just before carrier exit.
-        if (!rtx_pending_.empty()) retransmit_pending(now);
+        if (rtx_.PendingCount() != 0) retransmit_pending(now);
     }
 
     void vmux_net::retransmit_pending(uint64_t now) noexcept {
-        if (rtx_pending_.empty() || base_.disposed_.load(std::memory_order_acquire)) {
+        if (rtx_.PendingCount() == 0 || base_.disposed_.load(std::memory_order_acquire)) {
             return;
         }
 
         size_t burst = (size_t)PPP_MUX_RELIABILITY_RXT_BURST;
-        size_t consumed = 0;
-        for (; consumed < rtx_pending_.size() && burst != 0; ++consumed) {
-            const uint64_t key = rtx_pending_[consumed];
-            ppp::app::mux::MuxRtxEntry* entry = rtx_.Find(key);
-            if (NULLPTR == entry || !entry->retry_source) {
-                ppp::telemetry::Count("mux.rtx.spurious", 1);
-                continue; // ACKed/released since it was scheduled.
-            }
+        while (burst != 0) {
+            uint64_t key = 0;
+            const auto* entry = rtx_.NextRetry(key);
+            if (!entry) break;
             if (entry->last_sent_tick == now && entry->last_link_id != 0) {
-                entry->retry_source = nullptr;
+                rtx_.CancelRetry(key);
                 continue; // Already sent this turn; orphaned re-injections always go.
             }
             auto trace_retry = [&](const char* event, const vmux_linklayer_ptr& target) noexcept {
@@ -4473,7 +4515,6 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             ppp::telemetry::Count("mux.rtx.send", 1);
             --burst;
         }
-        rtx_pending_.erase(rtx_pending_.begin(), rtx_pending_.begin() + consumed);
     }
 
     uint64_t vmux_net::current_pto() const noexcept {
@@ -4518,7 +4559,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
 
     void vmux_net::collect_stalled_link_retries(uint64_t now) noexcept {
         if (multipath_scheduler_policy_.load(std::memory_order_acquire) != 0 ||
-            !rtx_pending_.empty() || count_live_carriers({}) < 2) return;
+            rtx_.PendingCount() != 0 || count_live_carriers({}) < 2) return;
 
         for (const auto& link : rx_links_) {
             if (!is_linklayer_active(link) || link->id_ == 0 || rtx_.LinkBytes(link->id_) == 0) continue;
@@ -4538,8 +4579,8 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 PPP_MUX_RELIABILITY_RXT_BURST, observed_gaps, link->id_, true);
             // Collection only returns keys. Mark each pending request just as
             // PTO/stall/replay do, or the drain will discard it as spurious.
-            for (uint64_t key : observed_gaps) rtx_.QueueRetry(key, rtx_pending_, "aged_gap");
-            if (!rtx_pending_.empty()) return;
+            for (uint64_t key : observed_gaps) rtx_.QueueRetry(key, "aged_gap");
+            if (rtx_.PendingCount() != 0) return;
             if (start == 0 || now - start < threshold) continue;
 
             // Cross-carrier reordering alone does not trigger a retry.
@@ -4555,8 +4596,8 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             link->pressure_streak_ = 0;
             std::vector<uint64_t> expired;
             rtx_.CollectExpired(now, threshold, std::max<uint64_t>(threshold, PPP_MUX_RELIABILITY_PTO_MAX),
-                PPP_MUX_RELIABILITY_RXT_BURST - rtx_pending_.size(), expired, link->id_);
-            for (uint64_t key : expired) rtx_.QueueRetry(key, rtx_pending_, "stall");
+                PPP_MUX_RELIABILITY_RXT_BURST - rtx_.PendingCount(), expired, link->id_);
+            for (uint64_t key : expired) rtx_.QueueRetry(key, "stall");
         }
     }
 
@@ -4652,29 +4693,29 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             maybe_send_ack(now, false);
 
             collect_stalled_link_retries(now);
-            if (rtx_pto_on_ && rtx_.size() != 0 && rtx_pending_.size() < PPP_MUX_RELIABILITY_RXT_BURST) {
+            if (rtx_pto_on_ && rtx_.size() != 0 && rtx_.PendingCount() < PPP_MUX_RELIABILITY_RXT_BURST) {
                 std::unordered_map<uint16_t, uint64_t> link_ptos;
                 for (const auto& link : rx_links_) {
                     if (link) link_ptos.emplace(link->id_, current_pto(link));
                 }
                 std::vector<uint64_t> expired;
                 rtx_.CollectExpired(now, current_pto(), PPP_MUX_RELIABILITY_PTO_MAX,
-                    PPP_MUX_RELIABILITY_RXT_BURST - rtx_pending_.size(), expired, 0, &link_ptos);
-                for (uint64_t key : expired) rtx_.QueueRetry(key, rtx_pending_, "pto");
+                    PPP_MUX_RELIABILITY_RXT_BURST - rtx_.PendingCount(), expired, 0, &link_ptos);
+                for (uint64_t key : expired) rtx_.QueueRetry(key, "pto");
                 if (!expired.empty()) {
                     ppp::telemetry::Count("mux.rtx.pto", 1);
                 }
             }
             // Also drives re-injected frames left over when no carrier had credit.
-            if (!rtx_pending_.empty()) {
+            if (rtx_.PendingCount() != 0) {
                 retransmit_pending(now);
             }
 
             // Send-window backstop: flows parked on the retransmit window are
             // normally resumed by the ACK that frees bytes; bytes freed by a
-            // flow reset (EraseCid) have no ACK, so retry here. Still-full
-            // flows simply park again.
-            if (drr_unpark_all()) {
+            // flow reset (EraseCid) have no ACK. Skip a still-full window
+            // without requeuing any of the parked turns.
+            if (drr_resume_ready()) {
                 process_tx_all_packets();
             }
 
@@ -4707,9 +4748,20 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         reliability_tick(); // Arms the wait chain; work is a no-op pre-establishment.
     }
 
-    void vmux_net::release_flow_reliability_state(uint32_t connection_id) noexcept {
+    void vmux_net::release_flow_reliability_state(uint32_t connection_id, tx_completion_list* abandoned) noexcept {
         intent_opening_frames_.erase(connection_id);
         if (ordering_mode_ == ordering_flow_v2) {
+            // Unbind the old sequence space before it can be recycled. A
+            // terminal drain still owns its local writes; only a reset fails
+            // them. Never invoke user code or free frames under this lock.
+            if (rtx_.CidBytes(connection_id) != 0) {
+                std::lock_guard<std::mutex> scope(tx_completion_mutex_);
+                if (!pending_payload_tx_completions_.empty()) {
+                    rtx_.VisitCidKeys(connection_id, [&](uint64_t key) {
+                        detach_payload_locked(key, abandoned);
+                    });
+                }
+            }
             rtx_.EraseCid(connection_id);
             ack_trackers_.erase(connection_id);
         }
@@ -5133,32 +5185,16 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     intent_classifiers_.erase(connection_id);
                     flow_intents_.erase(connection_id);
                     intent_accounted_flows_.erase(connection_id);
-                    release_flow_reliability_state(connection_id); // free RTX/FEC state for this cid
+                    tx_completion_list abandoned;
+                    release_flow_reliability_state(connection_id, drain_terminal_tx ? nullptr : &abandoned);
                     // Locally generated terminal FIN and earlier numbered frames
                     // must leave in order even after the socket is gone.
-                    if (drain_terminal_tx) return skt;
-                    auto txit = tx_flows_.find(connection_id);
-                    if (txit != tx_flows_.end()) {
-                        if (tx_data_frames_ >= txit->second.queue.size()) {
-                            tx_data_frames_ -= txit->second.queue.size();
-                        }
-                        else {
-                            tx_data_frames_ = 0;
-                        }
-                        if (txit->second.bytes <= tx_data_bytes_total_) {
-                            tx_data_bytes_total_ -= txit->second.bytes;
-                        }
-                        else {
-                            tx_data_bytes_total_ = 0;
-                        }
-                        if (txit->second.active) {
-                            active_tx_flows_.remove(connection_id);
-                        }
-                        if (txit->second.rtx_parked) {
-                            tx_rtx_parked_flows_.remove(connection_id);
-                        }
-                        tx_flows_.erase(txit);
+                    if (drain_terminal_tx) {
+                        drr_offer_flow_credit(connection_id);
+                        return skt;
                     }
+                    drop_flow_tx(connection_id);
+                    finish_tx_completions(abandoned, false);
                 }
             }
         }
@@ -5251,9 +5287,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         };
 
         if (prioritize_ctrl) {
-            // Control frames bypass acceleration and jump the data backlog. The
-            // optional completion is fired immediately (the frame is queued for a
-            // priority drain that runs at the top of process_tx_all_packets).
+            // Control frames bypass acceleration. Keep their completion until
+            // the write or until this bounded queue discards them.
+            tx_completion_ptr evicted;
             // Hard cap: a malicious or buggy peer cannot flood the control queue
             // without bound. When full, drop the oldest non-critical frame to make
             // room; SYN/FIN are never dropped, only stale ACKs/keepalives.
@@ -5265,6 +5301,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     const Byte fcmd = fh->cmd;
                     // Only drop feedback/keepalive frames, never SYN/FIN/mode_set.
                     if (fcmd == cmd_ack || fcmd == cmd_keep_alived) {
+                        evicted = std::move(it->completion);
                         tx_ctrl_queue_.erase(it);
                         dropped = true;
                         break;
@@ -5272,12 +5309,15 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 }
                 if (!dropped) {
                     // All queued frames are critical (SYN/FIN); reject the new one.
+                    finish_tx_completion(completion, false);
                     return false;
                 }
             }
             tx_packet ctrl{ packet, packet_length, completion };
             tx_ctrl_queue_.emplace_back(std::move(ctrl));
-            return process_tx_all_packets();
+            const bool accepted = process_tx_all_packets();
+            if (evicted) finish_tx_completion(evicted, false);
+            return accepted;
         }
 
         // flow turbo: a new connection's first packet (cmd_syn) is sent over the
@@ -5390,7 +5430,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
     }
 
     /** @brief Drains queued packets across free links using per-flow byte DRR. */
-    bool vmux_net::process_tx_compat_packets(bool interactive_only) noexcept {
+    bool vmux_net::process_tx_compat_packets(bool interactive_only, bool* one_short_sent) noexcept {
         while (!tx_links_.empty() && tx_data_frames_ > 0) {
             tx_packet nexting_packet;
             if (!drr_pop_next(nexting_packet, interactive_only)) {
@@ -5408,12 +5448,58 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             vmux_linklayer_ptr linklayer = tx_link_pick(nexting_packet.length, new_payload, 0, intent);
             if (NULLPTR == linklayer) {
                 const bool bulk_head = nexting_packet.length > 4096 || intent == ppp::app::mux::TcpIntent::Bandwidth;
+                const int multipath_policy = multipath_scheduler_policy_.load(std::memory_order_acquire);
+                const bool flow_v2_multipath = bulk_head && !interactive_only &&
+                    ordering_mode_ == ordering_flow_v2 && multipath_policy >= 0;
+                const bool intent_bypass = flow_v2_multipath && intent_routing_enabled();
+                if (intent_bypass || (flow_v2_multipath && multipath_policy == 0)) {
+                    drr_resume_ready(true);
+                }
+                // In the default policy a large frame may not fit even
+                // though an independent small PUSH fits the remaining credit.
+                // Bound the number of streams probed and borrow at most one
+                // short send per blocked head, without changing path policy.
+                const bool seek_default_bypass = flow_v2_multipath && !intent_bypass && multipath_policy == 0 &&
+                    new_payload && !nexting_packet.short_credit_yielded &&
+                    active_tx_flows_.size() <= 16 &&
+                    std::any_of(active_tx_flows_.begin(), active_tx_flows_.end(), [&](uint32_t other) {
+                        if (other == cid) return false;
+                        const auto it = tx_flows_.find(other);
+                        if (it == tx_flows_.end() || it->second.queue.empty()) return false;
+                        const auto& head = it->second.queue.front();
+                        return head.buffer && head.length >= static_cast<int>(sizeof(vmux_hdr)) &&
+                            head.length <= 4096 && reinterpret_cast<const vmux_hdr*>(head.buffer.get())->cmd == cmd_push;
+                    });
+                std::string_view first_route;
+                // Do not compete for the only route's credit, or alter a
+                // failover recovery. This fallback is for independent
+                // usable routes in default adaptive flow_v2 only.
+                const bool default_bypass = seek_default_bypass &&
+                    std::any_of(rx_links_.begin(), rx_links_.end(), [&](const auto& link) {
+                        if (!is_linklayer_active(link) || link->id_ == 0 || link->path_id_.empty()) return false;
+                        if (first_route.empty()) {
+                            first_route = link->path_id_;
+                            return false;
+                        }
+                        return first_route != link->path_id_;
+                    });
+                const auto blocked = default_bypass ? nexting_packet.buffer : nullptr;
                 drr_requeue_front(std::move(nexting_packet));
-                // A large frame can exhaust its own pool's credit while a
-                // separate flow still has an idle interactive carrier.
-                if (bulk_head && !interactive_only && active_tx_flows_.size() > 1 && intent_routing_enabled() &&
-                    ordering_mode_ == ordering_flow_v2 && multipath_scheduler_policy_.load(std::memory_order_acquire) >= 0) {
+                if (intent_bypass && active_tx_flows_.size() > 1) {
                     return process_tx_compat_packets(true);
+                }
+                if (default_bypass) {
+                    bool sent = false;
+                    const bool ok = process_tx_compat_packets(true, &sent);
+                    auto flow = tx_flows_.find(cid);
+                    if (flow != tx_flows_.end() && !flow->second.queue.empty() &&
+                        flow->second.queue.front().buffer == blocked) {
+                        flow->second.queue.front().short_credit_yielded = sent;
+                        if (flow->second.active && flow->second.wait == TxWindow::Send) {
+                            active_tx_flows_.splice(active_tx_flows_.begin(), active_tx_flows_, flow->second.turn);
+                        }
+                    }
+                    return ok;
                 }
                 break; // An ACK or local write completion returns credit.
             }
@@ -5422,7 +5508,12 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 drr_requeue_front(std::move(nexting_packet));
                 continue; // the refusing carrier was withdrawn
             }
-            if (interactive_only && rtx_pending_.empty()) {
+            if (one_short_sent) {
+                *one_short_sent = true;
+                ppp::telemetry::Count("mux.tx.short_credit_bypass", 1);
+                return true;
+            }
+            if (interactive_only && rtx_.PendingCount() == 0) {
                 ppp::telemetry::Count("mux.intent.interactive_credit_bypass", 1);
             }
 
@@ -5740,14 +5831,15 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         // Completions return carrier credit here. Give retained frames the
         // first data credit, rather than letting a busy DRR queue consume it
         // before the next ACK/timer gets a chance to repair the receiver's gap.
-        if (!rtx_pending_.empty()) {
+        if (rtx_.PendingCount() != 0) {
             retransmit_pending(now_tick());
             if (base_.disposed_.load(std::memory_order_acquire)) return false;
-            if (!rtx_pending_.empty()) {
+            if (rtx_.PendingCount() != 0) {
                 // A bulk repair waiting for its own path credit must leave
                 // the interactive path usable by independent flow-v2 DSNs.
                 if (intent_routing_enabled() && ordering_mode_ == ordering_flow_v2 &&
                     multipath_scheduler_policy_.load(std::memory_order_acquire) >= 0) {
+                    drr_resume_ready(true);
                     return process_tx_compat_packets(true);
                 }
                 return true;
@@ -5842,12 +5934,6 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         linklayer = ppp::make_shared_object<vmux_linklayer>();
         if (NULLPTR == linklayer) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxNetAddLinklayerAllocFailed);
-            return false;
-        }
-
-        std::shared_ptr<Byte> buffer = make_byte_array(max_buffers_size);
-        if (NULLPTR == buffer) {
-            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxNetAddLinklayerBufferAllocFailed);
             return false;
         }
 
@@ -6220,7 +6306,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                             ++it;
                             continue;
                         }
-                        rtx_.TakeLinkInflight(linklayer->id_, rtx_pending_);
+                        rtx_.TakeLinkInflight(linklayer->id_);
                     }
                 }
                 it = rx_links_.erase(it);

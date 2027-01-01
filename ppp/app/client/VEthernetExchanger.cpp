@@ -1446,10 +1446,10 @@ namespace ppp {
                 std::shared_ptr<ppp::transmissions::proxys::IForwarding> forwarding = switcher_->GetForwarding(); ;
                 if (NULLPTR != forwarding) {
                     ppp::string abs_url;
-                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, &abs_url, *y, false);
+                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, &abs_url, y, false);
                 }
                 else {
-                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, *y);
+                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, nullptr, y, true);
                 }
 
                 if (server.empty()) {

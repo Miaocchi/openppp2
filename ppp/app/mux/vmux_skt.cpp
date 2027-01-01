@@ -66,6 +66,7 @@ namespace vmux {
 
         status_.fin_ = true;
         status_.disposed_ = true;
+        status_.forwarding_.store(FALSE);
 
 #if defined(_WIN32)
         qoss_.reset();
@@ -179,10 +180,9 @@ namespace vmux {
                     tx_socket = ppp::make_shared_object<boost::asio::ip::tcp::socket>(*tx_context_);
                 }
 
-                tx_buffer_ = mux_->make_byte_array(vmux_net::max_buffers_size);
                 tx_socket_ = tx_socket;
 
-                if (NULLPTR == tx_socket || NULLPTR == tx_buffer_) {
+                if (NULLPTR == tx_socket) {
                     ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketAcceptBufferAllocFailed);
                     return false;
                 }
@@ -385,12 +385,6 @@ namespace vmux {
         std::shared_ptr<boost::asio::ip::tcp::socket> tx_socket = tx_socket_;
         if (NULLPTR == tx_socket) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketConnectSocketMissing);
-            return false;
-        }
-
-        tx_buffer_ = mux_->make_byte_array(vmux_net::max_buffers_size);
-        if (NULLPTR == tx_buffer_) {
-            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketConnectSendBufferAllocFailed);
             return false;
         }
 
@@ -606,7 +600,7 @@ namespace vmux {
         }
 
         std::shared_ptr<boost::asio::ip::tcp::socket> tx_socket = tx_socket_;
-        if (NULLPTR == tx_socket || NULLPTR == tx_buffer_) {
+        if (NULLPTR == tx_socket) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketSendContextNotReady);
             return false;
         }
@@ -940,8 +934,14 @@ namespace vmux {
             return false;
         }
         
+        // XON can overtake SYN-ACK. Remember the state but let connect_ok
+        // start the first read only after the socket is ready.
+        if (!status_.connected_ || local_eof_ || status_.fin_ || !status_.tx_acceleration_) {
+            return true;
+        }
+
         std::shared_ptr<boost::asio::ip::tcp::socket> tx_socket = tx_socket_;
-        if (NULLPTR == tx_socket || NULLPTR == tx_buffer_) {
+        if (NULLPTR == tx_socket) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketForwardRxContextInvalid);
             return false;
         }
@@ -951,10 +951,8 @@ namespace vmux {
             return false;
         }
 
-        if (local_eof_ || status_.fin_ || !status_.tx_acceleration_) {
-            return true;
-        }
-        
+        // One slot covers both the read and its PUSH. A fresh XON cannot
+        // spend it again while backpressure is holding the completion.
         int location = FALSE;
         if (!status_.forwarding_.compare_exchange_strong(location, TRUE)) {
             return true;
@@ -980,18 +978,12 @@ namespace vmux {
             [self, this, tx_socket, frame, read_length](const boost::system::error_code& ec, std::size_t bytes_transferred) noexcept {
                 vmux_post_exec(mux_->context_, mux_->strand_, 
                     [self, this, ec, bytes_transferred, frame, read_length]() noexcept {
-                        int location = TRUE; 
-                        if (status_.forwarding_.compare_exchange_strong(location, FALSE)) {
-                            active();
-                        }
-                        else {
-                            return true;
-                        }
-
                         if (status_.disposed_ || status_.fin_) return false;
+                        active();
                         const bool eof = ec == boost::asio::error::eof;
                         if (eof) local_eof_ = true; // XON must never re-arm this read.
                         if (eof && bytes_transferred == 0) {
+                            status_.forwarding_.store(FALSE);
                             if (send_write_fin()) return true;
                         }
                         else if (!ec || eof) {
@@ -1003,6 +995,7 @@ namespace vmux {
                             auto on_posted =
                                     [self, this, eof](bool successed) noexcept {
                                         if (successed) {
+                                            status_.forwarding_.store(FALSE);
                                             if (eof ? send_write_fin() : forward_to_rx_socket()) {
                                                 return true;
                                             }
@@ -1029,6 +1022,7 @@ namespace vmux {
                             }
                         }
                         elif(ec == boost::system::errc::resource_unavailable_try_again) {
+                            status_.forwarding_.store(FALSE);
                             if (forward_to_rx_socket()) {
                                 return true;
                             }
