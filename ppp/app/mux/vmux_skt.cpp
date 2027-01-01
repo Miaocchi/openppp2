@@ -179,10 +179,9 @@ namespace vmux {
                     tx_socket = ppp::make_shared_object<boost::asio::ip::tcp::socket>(*tx_context_);
                 }
 
-                tx_buffer_ = mux_->make_byte_array(vmux_net::max_buffers_size);
                 tx_socket_ = tx_socket;
 
-                if (NULLPTR == tx_socket || NULLPTR == tx_buffer_) {
+                if (NULLPTR == tx_socket) {
                     ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketAcceptBufferAllocFailed);
                     return false;
                 }
@@ -385,12 +384,6 @@ namespace vmux {
         std::shared_ptr<boost::asio::ip::tcp::socket> tx_socket = tx_socket_;
         if (NULLPTR == tx_socket) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketConnectSocketMissing);
-            return false;
-        }
-
-        tx_buffer_ = mux_->make_byte_array(vmux_net::max_buffers_size);
-        if (NULLPTR == tx_buffer_) {
-            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketConnectSendBufferAllocFailed);
             return false;
         }
 
@@ -606,7 +599,7 @@ namespace vmux {
         }
 
         std::shared_ptr<boost::asio::ip::tcp::socket> tx_socket = tx_socket_;
-        if (NULLPTR == tx_socket || NULLPTR == tx_buffer_) {
+        if (NULLPTR == tx_socket) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketSendContextNotReady);
             return false;
         }
@@ -941,7 +934,7 @@ namespace vmux {
         }
         
         std::shared_ptr<boost::asio::ip::tcp::socket> tx_socket = tx_socket_;
-        if (NULLPTR == tx_socket || NULLPTR == tx_buffer_) {
+        if (NULLPTR == tx_socket) {
             ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::VmuxSocketForwardRxContextInvalid);
             return false;
         }
@@ -1072,7 +1065,11 @@ namespace vmux {
         }
 
         status_.tx_acceleration_ = acceleration;
-        return acceleration ? forward_to_rx_socket() : true;
+        // Remember early XON/XOFF without starting a read before SYN-OK.
+        // The local socket may be handed off after SYN-OK; run() arms it.
+        if (!acceleration || !status_.connected_) return true;
+        if (!ingress_started_ && tx_socket_ && !tx_socket_->is_open()) return true;
+        return forward_to_rx_socket();
     }
 
     /**

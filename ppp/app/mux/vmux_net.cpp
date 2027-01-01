@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -4069,6 +4070,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         std::unordered_map<uint16_t, ppp::app::mux::MuxAckDelivery> ack_deliveries;
         std::unordered_map<uint16_t, ppp::app::mux::MuxAckDelivery> block_deliveries;
         tx_completion_list acknowledged_completions;
+        // Ack clears its output even for a drained CID. Reuse the released
+        // keys' storage across blocks in this frame, not across sessions.
+        std::vector<uint64_t> acknowledged;
         for (const ppp::app::mux::MuxAckBlock& block : blocks) {
             const uint32_t key_cid = (ordering_mode_ == ordering_compat) ? 0u : block.connection_id;
             std::vector<uint64_t> candidates;
@@ -4076,7 +4080,6 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             // Heterogeneous RTT can create DSN gaps without loss.
             const uint64_t fast_time_threshold = srtt_ms_ != 0
                 ? std::max<uint64_t>(srtt_ms_ / 4, 1) : 0;
-            std::vector<uint64_t> acknowledged;
             const uint64_t sample = rtx_.Ack(key_cid, block.largest, block.ranges, now,
                 (uint32_t)PPP_MUX_FAST_RETX_THRESHOLD, fast_time_threshold, candidates,
                 &ack_link_id, nullptr, &block_deliveries, &pool_acked_payload_bytes_, rtx_fast_on_,
@@ -5399,6 +5402,15 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             if (NULLPTR == linklayer) {
                 const bool bulk_head = nexting_packet.length > 4096 || intent == ppp::app::mux::TcpIntent::Bandwidth;
                 drr_requeue_front(std::move(nexting_packet));
+                // Repeated failed selections can rotate a backlogged short
+                // flow past every grant. Preserve its existing turn on the
+                // same failover carrier; never borrow credit or switch paths.
+                if (!bulk_head && new_payload && !interactive_only &&
+                    multipath_scheduler_policy_.load(std::memory_order_acquire) == 1 &&
+                    ordering_mode_ == ordering_flow_v2 && !intent_routing_enabled() &&
+                    active_tx_flows_.size() > 1 && active_tx_flows_.back() == cid) {
+                    active_tx_flows_.splice(active_tx_flows_.begin(), active_tx_flows_, std::prev(active_tx_flows_.end()));
+                }
                 // A large frame can exhaust its own pool's credit while a
                 // separate flow still has an idle interactive carrier.
                 if (bulk_head && !interactive_only && active_tx_flows_.size() > 1 && intent_routing_enabled() &&

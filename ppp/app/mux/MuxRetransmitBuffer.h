@@ -59,26 +59,39 @@ struct MuxAckDelivery final {
     }
 };
 
+struct MuxRtxEntry;
+struct MuxRtxPosition final {
+    std::uint64_t key;
+    MuxRtxEntry* entry;
+};
+
 /** One retained outbound frame awaiting peer acknowledgment. */
 struct MuxRtxEntry final {
     std::shared_ptr<std::uint8_t> buffer;         ///< Full vmux frame (header + payload).
     int                           length = 0;     ///< Frame length in bytes.
+    std::uint32_t                 attempts = 0;   ///< Retransmissions already performed.
     std::uint64_t                 first_sent_tick = 0; ///< Tick of the first transmission.
     std::uint64_t                 last_sent_tick = 0;  ///< Tick of the most recent (re)transmission.
-    std::uint32_t                 attempts = 0;   ///< Retransmissions already performed.
     const char*                   retry_source = nullptr; ///< One outstanding retry request across ACK, PTO and carrier exit.
     std::uint64_t                 retry_delay_ms = 0; ///< Initial carrier RTT for fast loss detection, then the replacement feedback interval.
-    std::uint32_t                 fast_rtx_mark = 0;   ///< largest-acked value at the last fast retransmit (dedup).
     std::uint64_t                 gap_observed_tick = 0; ///< First ACK above the outstanding sequence.
+    std::uint32_t                 fast_rtx_mark = 0;   ///< largest-acked value at the last fast retransmit (dedup).
     std::uint16_t                 orig_link_id = 0;  ///< Carrier link the frame was FIRST sent on (for per-link RTT attribution).
     std::uint16_t                 last_link_id = 0;  ///< Carrier link the frame was most recently (re)sent on (for per-link PTO).
     MuxDeliveryStamp delivery_stamp;
     std::size_t payload_bytes = 0;
-    std::list<std::uint64_t>::iterator order;     ///< Position in the insertion-ordered list (stable iterator).
+    std::list<MuxRtxPosition>::iterator order;
 };
 
 class MuxRetransmitBuffer final {
 public:
+    // The order list and flow maps hold references into one another.
+    MuxRetransmitBuffer() = default;
+    MuxRetransmitBuffer(const MuxRetransmitBuffer&) = delete;
+    MuxRetransmitBuffer& operator=(const MuxRetransmitBuffer&) = delete;
+    MuxRetransmitBuffer(MuxRetransmitBuffer&&) = default;
+    MuxRetransmitBuffer& operator=(MuxRetransmitBuffer&&) = default;
+
     /** Pack (connection_id, sequence) into one ordering key. */
     static constexpr std::uint64_t Key(std::uint32_t connection_id, std::uint32_t sequence) noexcept {
         return (static_cast<std::uint64_t>(connection_id) << 32) | sequence;
@@ -104,15 +117,34 @@ public:
         std::size_t payload_bytes = 0,
         std::uint64_t initial_fast_delay_ms = 0) {
         const std::uint64_t key = Key(connection_id, sequence);
-        if (entries_.find(key) != entries_.end()) {
-            return true; // Already tracked (defensive; sends are unique per key).
-        }
-        if (length <= 0 || (byte_cap > 0 && bytes_ + static_cast<std::size_t>(length) > byte_cap)) {
-            return false;
+        // A duplicate consumes no additional credit, even at the cap.
+        if (length <= 0 || (byte_cap > 0 &&
+                (bytes_ >= byte_cap || static_cast<std::size_t>(length) > byte_cap - bytes_))) {
+            return Find(key) != nullptr;
         }
 
-        order_.emplace_back(key);
-        MuxRtxEntry entry;
+        auto [flow, created] = cid_flight_.try_emplace(connection_id);
+        auto& flight = flow->second;
+        auto& entries = flight.entries;
+        // Newly opened or stop-and-wait flows can reuse only the bucket
+        // array from the previous drain. No key, stamp or frame survives.
+        if (created && spare_.bucket_count() > 1) entries.swap(spare_);
+        MuxRtxEntry* retained = nullptr;
+        try {
+            const auto [it, inserted] = entries.try_emplace(key);
+            if (!inserted) return true;
+            retained = &it->second;
+            order_.push_back({key, retained});
+            AddLinkBytes(link_id, static_cast<std::size_t>(length));
+        } catch (...) {
+            if (retained) {
+                if (!order_.empty() && order_.back().entry == retained) order_.pop_back();
+                entries.erase(key);
+            }
+            if (entries.empty()) cid_flight_.erase(flow);
+            throw;
+        }
+        auto& entry = *retained;
         entry.buffer = buffer;
         entry.length = length;
         entry.first_sent_tick = now;
@@ -122,11 +154,14 @@ public:
         entry.delivery_stamp = delivery_stamp;
         entry.payload_bytes = payload_bytes;
         entry.retry_delay_ms = initial_fast_delay_ms;
+        // A fast ACK must be strictly ahead of this DSN. Zero itself is a
+        // valid largest after wrap, so it cannot serve as the initial mark.
+        entry.fast_rtx_mark = sequence;
         entry.order = (--order_.end());
-        entries_.emplace(key, std::move(entry));
         bytes_ += static_cast<std::size_t>(length);
-        cid_flight_[connection_id].bytes += static_cast<std::size_t>(length);
-        AddLinkBytes(link_id, static_cast<std::size_t>(length));
+        flight.bytes += static_cast<std::size_t>(length);
+        flight.low = std::min(flight.low, sequence);
+        flight.high = std::max(flight.high, sequence);
         return true;
     }
 
@@ -138,7 +173,8 @@ public:
      * frame, its carrier feedback interval must also have elapsed and the
      * peer must have acknowledged data first sent after the retransmission.
      * A candidate is reported at most once per advancing @p largest. When
-     * @p collect_fast is false, holes are neither reported nor marked.
+     * @p collect_fast is false, skip fast retries but still timestamp
+     * newly observed gaps for the independent stall timer.
      * If supplied, @p cumulative_payload accumulates newly acknowledged payload
      * bytes across calls, saturating at UINT64_MAX regardless of carrier attribution.
      * If supplied, @p acknowledged_keys receives the keys released by this ACK.
@@ -160,8 +196,7 @@ public:
         bool collect_fast = true,
         std::vector<std::uint64_t>* acknowledged_keys = nullptr) {
         std::uint64_t rtt_sample = 0;
-        std::vector<std::uint64_t> acked;
-        std::vector<std::uint32_t> acked_sequences;
+        if (acknowledged_keys) acknowledged_keys->clear();
         if (nullptr != out_link_id) {
             *out_link_id = 0;
         }
@@ -174,41 +209,26 @@ public:
         // Late ACKs for a drained/reset flow require no scan of other flows.
         auto flow = cid_flight_.find(connection_id);
         if (flow == cid_flight_.end()) return 0;
-        const auto candidate_start = fast_candidates.size();
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (KeyCid(it->first) != connection_id) {
-                ++it;
-                continue;
-            }
+        auto& flight = flow->second;
+        auto& entries = flight.entries;
+        bool newly_acked = false;
+        std::uint32_t newest_acked = 0;
+        const auto release = [&](auto it) {
             const auto seq = static_cast<std::uint32_t>(it->first);
-            const bool acknowledged = std::any_of(ranges.begin(), ranges.end(),
-                [seq](const MuxAckRange& range) { return seq >= range.start && seq <= range.end; });
-            if (!acknowledged) {
-                auto& entry = it->second;
-                if (collect_fast && !entry.retry_source && largest > seq && largest - seq >= fast_threshold &&
-                    entry.fast_rtx_mark != largest &&
-                    now >= entry.last_sent_tick && now - entry.last_sent_tick >= std::max(fast_time_threshold, entry.retry_delay_ms)) {
-                    fast_candidates.push_back(it->first);
-                }
-                ++it;
-                continue;
-            }
-            if (rtt_sample == 0 && it->second.attempts == 0 && now >= it->second.first_sent_tick) {
-                rtt_sample = now - it->second.first_sent_tick;
-                if (nullptr != out_link_id) {
-                    *out_link_id = it->second.orig_link_id;
-                }
+            if (!newly_acked || largest - seq < largest - newest_acked) newest_acked = seq;
+            newly_acked = true;
+            const auto& entry = it->second;
+            if (rtt_sample == 0 && entry.attempts == 0 && now >= entry.first_sent_tick) {
+                rtt_sample = now - entry.first_sent_tick;
+                if (out_link_id) *out_link_id = entry.orig_link_id;
             }
             // Delivery belongs to the link carrying the final transmission.
             // RTT sampling above intentionally remains tied to orig_link_id
             // and Karn's rule; these are separate accounting concepts.
-            if (nullptr != out_link_acked_bytes && it->second.last_link_id != 0) {
-                (*out_link_acked_bytes)[it->second.last_link_id] +=
-                    static_cast<std::size_t>(it->second.length);
+            if (out_link_acked_bytes && entry.last_link_id != 0) {
+                (*out_link_acked_bytes)[entry.last_link_id] += static_cast<std::size_t>(entry.length);
             }
-            // VMUX ACKs can confirm an earlier copy after a retransmission.
             // Only an unambiguous first send can anchor a delivery sample.
-            const auto& entry = it->second;
             if (out_deliveries && entry.last_link_id != 0 && entry.attempts == 0 &&
                 entry.delivery_stamp.valid && entry.payload_bytes != 0) {
                 (*out_deliveries)[entry.last_link_id].Merge(
@@ -218,54 +238,95 @@ public:
                 *cumulative_payload = entry.payload_bytes > UINT64_MAX - *cumulative_payload
                     ? UINT64_MAX : *cumulative_payload + entry.payload_bytes;
             }
-            if (acknowledged_keys) acked.push_back(it->first);
-            acked_sequences.push_back(seq);
-            ReleaseLinkBytes(it->second.last_link_id, static_cast<std::size_t>(it->second.length));
-            bytes_ -= static_cast<std::size_t>(it->second.length);
-            flow->second.bytes -= static_cast<std::size_t>(entry.length);
-            flow->second.latest_acked_send = std::max(flow->second.latest_acked_send, entry.first_sent_tick);
-            order_.erase(it->second.order);
-            it = entries_.erase(it);
+            if (acknowledged_keys) acknowledged_keys->push_back(it->first);
+            ReleaseLinkBytes(entry.last_link_id, static_cast<std::size_t>(entry.length));
+            bytes_ -= static_cast<std::size_t>(entry.length);
+            flight.bytes -= static_cast<std::size_t>(entry.length);
+            flight.latest_acked_send = std::max(flight.latest_acked_send, entry.first_sent_tick);
+            order_.erase(entry.order);
+            return entries.erase(it);
+        };
+
+        // Clip cumulative ACK history to this CID's live sequence space.
+        // Bound point lookups by the flight, not by any peer-supplied span.
+        // A single range is cheap to test during a scan. For multiple ranges,
+        // allow more point lookups to avoid testing each entry against each range.
+        // Wide or sparse ranges still fall back to one walk of this CID.
+        auto budget = entries.size() / (ranges.size() == 1 ? 4 : 2);
+        auto pending = ranges.begin();
+        for (; pending != ranges.end(); ++pending) {
+            const auto& range = *pending;
+            const auto first = std::max(range.start, flight.low);
+            const auto last = std::min(range.end, flight.high);
+            if (last < first) continue;
+            // A dense flight and one range give an exact completion count.
+            // Reserve once, never allocating for holes or stale ACK history.
+            if (last != first && acknowledged_keys && ranges.size() == 1 &&
+                flight.high - flight.low == entries.size() - 1) {
+                acknowledged_keys->reserve(static_cast<std::size_t>(last - first) + 1);
+            }
+            if (last - first >= budget) break;
+            budget -= last - first + 1;
+            for (auto seq = last; ; --seq) {
+                auto it = entries.find(Key(connection_id, seq));
+                if (it != entries.end()) release(it);
+                if (seq == first) break;
+            }
+            // At least half the entries remain, so these updates cannot wrap.
+            if (first == flight.low) flight.low = last + 1;
+            if (last == flight.high) flight.high = first - 1;
+        }
+        // Earlier ranges are exhausted. Only the unprocessed suffix can
+        // match a remaining entry, even when ranges overlap or arrive unsorted.
+        if (pending != ranges.end()) {
+            std::uint32_t low = UINT32_MAX, high = 0;
+            for (auto it = entries.begin(); it != entries.end();) {
+                const auto seq = static_cast<std::uint32_t>(it->first);
+                if (std::any_of(pending, ranges.end(), [seq](const MuxAckRange& range) {
+                        return seq >= range.start && seq <= range.end;
+                    })) {
+                    it = release(it);
+                } else {
+                    low = std::min(low, seq);
+                    high = std::max(high, seq);
+                    ++it;
+                }
+            }
+            if (entries.empty()) {
+                if (entries.bucket_count() <= 16) entries.swap(spare_);
+                cid_flight_.erase(flow);
+                return rtt_sample;
+            }
+            flight.low = low;
+            flight.high = high;
         }
 
-        // An ACK above an outstanding DSN observes that hole for the first time
-        // (the unacknowledged-ACK "gap observed" stamp the stall path ages).
-        // Candidates themselves were collected above, under collect_fast.
-        std::uint32_t newest_acked = largest;
-        if (!acked_sequences.empty()) {
-            newest_acked = *std::min_element(acked_sequences.begin(), acked_sequences.end(),
-                [largest](std::uint32_t a, std::uint32_t b) {
-                    return largest - a < largest - b;
-                });
-        }
-        for (auto& kv : entries_) {
-            if (KeyCid(kv.first) != connection_id) {
-                continue;
-            }
-            MuxRtxEntry& entry = kv.second;
-            if (entry.gap_observed_tick != 0 || acked_sequences.empty()) {
-                continue;
-            }
-            const std::uint32_t seq = static_cast<std::uint32_t>(kv.first & 0xFFFFFFFFu);
-            const std::uint32_t distance = newest_acked - seq;
-            if (distance != 0 && distance < 0x80000000u) {
+        // In ordinary order, earlier DSNs can also sit across the wrap.
+        const auto may_have_older = [&](std::uint32_t seq) {
+            return flight.low < seq || flight.high - seq >= 0x80000000u;
+        };
+        const bool check_gaps = newly_acked && may_have_older(newest_acked);
+        const bool check_fast = collect_fast && may_have_older(largest);
+        if (!check_fast && !check_gaps) return rtt_sample;
+
+        // Only a newly released frame starts the stall clock. A duplicate ACK
+        // can still satisfy the fast retransmit time threshold for an old gap.
+        for (auto& [key, entry] : entries) {
+            const auto seq = static_cast<std::uint32_t>(key);
+            const std::uint32_t gap = newest_acked - seq;
+            if (check_gaps && !entry.gap_observed_tick && gap != 0 && gap < 0x80000000u) {
                 entry.gap_observed_tick = now;
             }
-        }
-
-        // Frames retain their DSN on retry. Later ACKs from the original flight
-        // can advance largest for many RTTs without saying anything about the
-        // replacement. Require delivery of a frame first sent after that retry.
-        auto accepted = fast_candidates.begin() + candidate_start;
-        for (auto candidate = accepted; candidate != fast_candidates.end(); ++candidate) {
-            auto& entry = entries_.find(*candidate)->second;
-            if (entry.attempts != 0 && flow->second.latest_acked_send <= entry.last_sent_tick) continue;
+            const std::uint32_t distance = largest - seq;
+            if (!check_fast || entry.retry_source || distance >= 0x80000000u ||
+                distance < fast_threshold || distance <= entry.fast_rtx_mark - seq ||
+                now < entry.last_sent_tick ||
+                now - entry.last_sent_tick < std::max(fast_time_threshold, entry.retry_delay_ms)) continue;
+            // ACKs from the original flight say nothing about a replacement.
+            if (entry.attempts != 0 && flight.latest_acked_send <= entry.last_sent_tick) continue;
+            fast_candidates.push_back(key);
             entry.fast_rtx_mark = largest;
-            *accepted++ = *candidate;
         }
-        fast_candidates.erase(accepted, fast_candidates.end());
-        if (acknowledged_keys) acknowledged_keys->swap(acked);
-        if (flow->second.bytes == 0) cid_flight_.erase(flow);
         return rtt_sample;
     }
 
@@ -311,11 +372,11 @@ private:
         std::vector<std::uint64_t>& expired, std::uint16_t link_id,
         const std::unordered_map<std::uint16_t, std::uint64_t>* link_ptos,
         bool observed_gaps_only) const {
-        for (const auto key : order_) {
+        for (const auto& position : order_) {
             if (expired.size() >= max_count) {
                 break;
             }
-            const MuxRtxEntry& entry = entries_.find(key)->second;
+            const MuxRtxEntry& entry = *position.entry;
             if (entry.retry_source || (link_id != 0 && entry.last_link_id != link_id)) {
                 continue;
             }
@@ -336,15 +397,18 @@ private:
             effective = BackedOffPto(effective, entry.attempts, pto_max);
             if (entry.attempts != 0) effective = std::max(effective, entry.retry_delay_ms);
             if ((now - entry.last_sent_tick) >= effective) {
-                expired.push_back(key);
+                expired.push_back(position.key);
             }
         }
     }
 
 public:
     MuxRtxEntry* Find(std::uint64_t key) noexcept {
-        auto it = entries_.find(key);
-        return it == entries_.end() ? nullptr : &it->second;
+        auto flow = cid_flight_.find(KeyCid(key));
+        if (flow == cid_flight_.end()) return nullptr;
+        auto& entries = flow->second.entries;
+        auto it = entries.find(key);
+        return it == entries.end() ? nullptr : &it->second;
     }
 
     static std::uint64_t BackedOffPto(std::uint64_t base, std::uint32_t attempts,
@@ -398,47 +462,42 @@ public:
         if (link_id == 0) {
             return;
         }
-        for (std::uint64_t key : order_) {
-            auto it = entries_.find(key);
-            if (it == entries_.end() || it->second.last_link_id != link_id) {
+        for (const auto& [key, entry] : order_) {
+            if (entry->last_link_id != link_id) {
                 continue;
             }
-            ReleaseLinkBytes(link_id, static_cast<std::size_t>(it->second.length));
+            ReleaseLinkBytes(link_id, static_cast<std::size_t>(entry->length));
             // The numeric ID may be reused before this frame is retransmitted.
             // A late ACK must not supply an RTT/rate sample to its replacement.
-            it->second.orig_link_id = 0;
-            it->second.last_link_id = 0;
-            it->second.last_sent_tick = 0;
-            if (it->second.retry_source) it->second.retry_source = "exit";
-            else QueueRetry(key, out, "exit");
+            entry->orig_link_id = 0;
+            entry->last_link_id = 0;
+            entry->last_sent_tick = 0;
+            if (!entry->retry_source) out.push_back(key);
+            entry->retry_source = "exit";
         }
     }
 
     /** Drop every entry of one connection space (flow reset / flow release). */
     void EraseCid(std::uint32_t connection_id) {
-        cid_flight_.erase(connection_id);
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (KeyCid(it->first) == connection_id) {
-                bytes_ -= static_cast<std::size_t>(it->second.length);
-                ReleaseLinkBytes(it->second.last_link_id, static_cast<std::size_t>(it->second.length));
-                order_.erase(it->second.order);
-                it = entries_.erase(it);
-            }
-            else {
-                ++it;
-            }
+        auto flow = cid_flight_.find(connection_id);
+        if (flow == cid_flight_.end()) return;
+        for (const auto& kv : flow->second.entries) {
+            const auto& entry = kv.second;
+            ReleaseLinkBytes(entry.last_link_id, static_cast<std::size_t>(entry.length));
+            order_.erase(entry.order);
         }
+        bytes_ -= flow->second.bytes;
+        cid_flight_.erase(flow);
     }
 
     void Clear() noexcept {
-        entries_.clear();
         order_.clear();
         cid_flight_.clear();
         link_bytes_.clear();
         bytes_ = 0;
     }
 
-    std::size_t size() const noexcept { return entries_.size(); }
+    std::size_t size() const noexcept { return order_.size(); }
     std::size_t bytes() const noexcept { return bytes_; }
 
     /** Unacked bytes retained for one connection space (released by Ack / EraseCid). */
@@ -470,14 +529,21 @@ private:
     }
 
     struct CidFlight {
+        std::unordered_map<std::uint64_t, MuxRtxEntry> entries;
         std::size_t bytes = 0;
         std::uint64_t latest_acked_send = 0;
+        // Inclusive bounds in ordinary uint32 order. After a partial ACK
+        // the bounds may include holes; they never exclude a live DSN.
+        std::uint32_t low = UINT32_MAX;
+        std::uint32_t high = 0;
     };
 
-    // std::list iterators are stable across insert/erase, so each entry can
-    // store its position for O(1) removal from the insertion-ordered list.
-    std::list<std::uint64_t>                                       order_;
-    std::unordered_map<std::uint64_t, MuxRtxEntry>                 entries_;
+    // A single small empty table per session, never a cache of CIDs.
+    std::unordered_map<std::uint64_t, MuxRtxEntry> spare_;
+
+    // Rehash preserves entry addresses. Unlink before erasing the owning
+    // map node so global PTO/exit scans can follow pointers without hashing.
+    std::list<MuxRtxPosition>                                     order_;
     std::unordered_map<std::uint32_t, CidFlight>                   cid_flight_;
     std::unordered_map<std::uint16_t, std::size_t>                 link_bytes_;
     std::size_t                                                    bytes_ = 0;

@@ -145,6 +145,18 @@ struct vmux_net_test_access {
         });
     }
 
+    static void CheckXonDuringHandoff(const std::shared_ptr<vmux_net>& mux) {
+        RunOnStrandVoid(*mux, [&]() {
+            auto skt = std::make_shared<vmux_skt>(mux, 1);
+            mux->skts_[1] = skt;
+            skt->tx_socket_ = std::make_shared<boost::asio::ip::tcp::socket>(*mux->get_context());
+            if (!skt->tx_acceleration(true) || skt->ingress_started_ ||
+                !skt->connect_ok(true) || !skt->tx_acceleration(true) || skt->ingress_started_) {
+                throw std::runtime_error("XON failed or armed a read before local socket handoff");
+            }
+        });
+    }
+
     // Only the carrier is stepped by the test. Both TCP read/write pumps,
     // TX sequencing/completions, and both receiver ordering paths are real.
     static void AttachStream(const std::shared_ptr<vmux_net>& mux,
@@ -154,7 +166,9 @@ struct vmux_net_test_access {
             auto skt = std::make_shared<vmux_skt>(mux, 1);
             mux->skts_[1] = skt;
             skt->tx_socket_ = socket;
-            skt->tx_buffer_ = mux->make_byte_array(vmux_net::max_buffers_size);
+            if (!skt->tx_acceleration(true) || skt->ingress_started_) {
+                throw std::runtime_error("XON armed a read before SYN-OK");
+            }
             if (!skt->connect_ok(true)) throw std::runtime_error("start stream");
         });
     }
@@ -2197,6 +2211,45 @@ public:
     }
 };
 
+// No carrier has accepted a frame yet. Merely appending a second frame to
+// the blocked flow must not cost that flow its next failover credit.
+void TestFailoverKeepsBlockedDrrTurn() {
+    using Access = vmux::vmux_net_test_access;
+    auto mux = MakeMux(true);
+    Access::ConfigureFlowV2(*mux, 65536, 1000);
+    mux->set_multipath_scheduler_policy(true, true);
+    const auto attach = [&](std::uint16_t id) {
+        auto link = Access::MakeDeadLink(true);
+        auto carrier = std::make_shared<SchedulerTestTransport>();
+        auto wire = std::make_shared<CaptureTransmission>(
+            mux->get_context(), mux->get_strand(), mux->AppConfiguration);
+        wire->SetMaxPendingBytes(49152);
+        carrier->transmission = wire;
+        link->connection = carrier;
+        link->id_ = id;
+        link->path_id_ = id == 1 ? "primary" : "standby";
+        Access::AttachLink(*mux, link);
+        return std::make_pair(link, wire);
+    };
+    const auto [primary, first] = attach(1);
+    const auto [standby, second] = attach(2);
+    Access::SetQueuedBytes(primary, 49152);
+    Require(Access::PostPush(*mux, 7, 384), "block the first head on the preferred carrier");
+    Require(Access::PostPush(*mux, 8, 8192), "queue the next independent flow");
+    Require(Access::PostPush(*mux, 7, 384), "grow the blocked flow without spending its turn");
+    DrainContext(mux);
+    Require(Access::TxDataFrames(*mux) == 3 && Access::TxActiveRingSize(*mux) == 2 &&
+        first->frames.empty() && second->frames.empty(), "blocked credit must not cause a failover");
+    Access::SetQueuedBytes(primary, 0);
+    Require(Access::ProcessTxAll(*mux), "restore the selected carrier's credit");
+    DrainContext(mux);
+    Require(first->frames.size() == 3 && second->frames.empty() &&
+        Access::TxDataFrames(*mux) == 0 && Access::TxActiveRingSize(*mux) == 0,
+        "all queued frames leave exactly once on the original carrier");
+    Require(first->frames[0].length == 384 + Access::HeaderBytes(),
+        "a failed carrier selection is not a successful DRR visit");
+}
+
 void TestAgedGapQueuesAndRepairsExactlyOnce() {
     using Access = vmux::vmux_net_test_access;
     const auto run = [](bool late_ack, bool blocked_survivor) {
@@ -3255,6 +3308,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        vmux::vmux_net_test_access::CheckXonDuringHandoff(MakeMux());
         TestIngressReceiveBuffer(0);
         TestIngressReceiveBuffer(32 << 10);
         TestIngressReceiveBuffer(1 << 20);
@@ -3280,6 +3334,7 @@ int main(int argc, char** argv) {
         TestStaleCapacityKeepsMeasuredBdpAboveStartupWindow();
         TestFreshCapacityDoesNotBypassAdaptiveFlightCredit();
         TestVmuxCompressedAckUsesSendInterval();
+        TestFailoverKeepsBlockedDrrTurn();
         TestTxFlowDrrPrefersOtherCidAfterQuantum();
         TestTxFlowDrrDrainsBytesWithinQuantumBeforeRotating();
         TestTxFlowDrrSendsFrameLargerThanQuantumImmediately();
