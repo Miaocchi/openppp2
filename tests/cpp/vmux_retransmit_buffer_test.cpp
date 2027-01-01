@@ -697,3 +697,32 @@ BOOST_AUTO_TEST_CASE(aged_gap_filter_survives_reorder_reset_retransmit_and_link_
     rtx.Ack(10, 1, {{1, 1}}, 3800, 3, 0, candidates);
     check(4700, {});
 }
+
+BOOST_AUTO_TEST_CASE(hinted_tracking_preserves_a_live_key_across_wrap_and_full_window_reuse) {
+    using Buffer = mux::MuxRetransmitBuffer;
+    Buffer rtx;
+    auto packet = make_frame(1);
+    const auto key = Buffer::Key(7, 0);
+    BOOST_REQUIRE(rtx.Track(7, UINT32_MAX, packet, 10, 1000, 0, 1));
+    BOOST_REQUIRE(rtx.Track(7, 0, packet, 10, 1001, 0, 1));
+    const auto* retained = rtx.Find(key);
+    BOOST_REQUIRE(retained && rtx.QueueRetry(key, "pto"));
+    for (std::uint32_t i = 254; i; --i) {
+        BOOST_REQUIRE(rtx.Track(7, i, packet, 10, 1002, 0, 1));
+    }
+    BOOST_REQUIRE(rtx.Track(7, 0, make_frame(2), 77, 2000, 0, 2));
+    BOOST_REQUIRE(rtx.Find(key) == retained);
+    BOOST_TEST(retained->first_sent_tick == 1001u);
+    BOOST_TEST(retained->buffer.get() == packet.get());
+    BOOST_TEST(rtx.size() == 256u);
+    BOOST_TEST(rtx.LinkBytes(1) == 2560u);
+    BOOST_TEST(rtx.LinkBytes(2) == 0u);
+    std::vector<std::uint64_t> fast;
+    rtx.Ack(7, 254, {{UINT32_MAX, UINT32_MAX}, {0, 254}}, 2100, 3, 0, fast);
+    BOOST_TEST(rtx.bytes() == 0u);
+    BOOST_TEST(rtx.PendingCount() == 0u);
+    BOOST_TEST(packet.use_count() == 1);
+    BOOST_REQUIRE(rtx.Track(7, 0, make_frame(3), 77, 2200, 0, 2));
+    BOOST_TEST(rtx.Find(key)->first_sent_tick == 2200u);
+    BOOST_TEST(rtx.LinkBytes(2) == 77u);
+}

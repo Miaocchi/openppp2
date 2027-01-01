@@ -904,6 +904,50 @@ struct vmux_net_test_access {
         });
     }
 
+    static void HoldFeedback(vmux_net& mux, std::uint32_t cursor) {
+        RunOnStrandVoid(mux, [&]() {
+            mux.ack_delay_ms_ = 20;
+            mux.ack_last_sent_tick_ = 700;
+            mux.ack_block_cursor_ = cursor;
+        });
+    }
+
+    static void NoteAck(vmux_net& mux, std::uint32_t cid, std::uint32_t seq) {
+        RunOnStrandVoid(mux, [&]() { mux.note_ack_pending(cid, seq, 701); });
+    }
+
+    static void ReleaseAckSpace(vmux_net& mux, std::uint32_t cid) {
+        RunOnStrandVoid(mux, [&]() { mux.release_flow_reliability_state(cid, nullptr); });
+    }
+
+    static bool PendingAcks(vmux_net& mux, std::size_t count, std::uint32_t cursor, bool partial) {
+        return RunOnStrand(mux, [&]() {
+            return mux.ack_pending_cids_.size() == count && mux.ack_block_cursor_ == cursor &&
+                mux.ack_partial_pending_ == partial &&
+                (count || (!mux.ack_pending_count_ && !mux.ack_first_pending_tick_));
+        });
+    }
+
+    // No carrier in these fixtures. Consume the feedback and release any
+    // synthetic control frames so a rejected submission can be retried.
+    static std::vector<ppp::app::mux::MuxAckBlock> TakeFeedback(vmux_net& mux, bool force) {
+        return RunOnStrand(mux, [&]() {
+            mux.maybe_send_ack(701, force);
+            std::vector<ppp::app::mux::MuxAckBlock> blocks;
+            for (const auto& p : mux.tx_ctrl_queue_) {
+                const auto* h = reinterpret_cast<const vmux_net::vmux_hdr*>(p.buffer.get());
+                if (h->cmd != vmux_net::cmd_ack) continue;
+                if (!blocks.empty() || h->seq || !ppp::app::mux::DecodeMuxAckFrame(
+                    p.buffer.get() + sizeof(*h), p.length - sizeof(*h),
+                    PPP_MUX_ACK_MAX_BLOCKS, PPP_MUX_ACK_MAX_RANGES, blocks)) {
+                    throw std::runtime_error("unexpected feedback frame");
+                }
+            }
+            mux.tx_ctrl_queue_.clear();
+            return blocks;
+        });
+    }
+
     static void FlushAck(vmux_net& mux, std::uint32_t cid, std::uint32_t seq,
         bool new_data) {
         RunOnStrandVoid(mux, [&]() {
@@ -1552,6 +1596,120 @@ void TestWindowSharesReturnedBytesOnce() {
         Require(A::PopTxCid(*mux) == cid, "no duplicate or stranded waiter");
     }
     Require(A::TxDataFrames(*mux) == 0 && !A::ResumeWindow(*mux), "drained shared credit queue");
+}
+
+void TestAckResetRetiresOnlyItsSequenceSpace() {
+    using A = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::HoldFeedback(*mux, 0);
+    A::RunOnStrandVoid(*mux, [&]() {
+        for (std::uint32_t cid = 1; cid <= 2 * PPP_MUX_FLOW_MAX_CONTEXTS; ++cid) {
+            A::NoteAck(*mux, cid, 1);
+            A::ReleaseAckSpace(*mux, cid);
+            Require(A::PendingAcks(*mux, 0, 0, false), "reset left delayed feedback behind");
+        }
+    });
+    A::EnableCompatReliability(*mux, false);
+    A::NoteAck(*mux, 33, 9);
+    A::ReleaseAckSpace(*mux, 33);
+    Require(A::PendingAcks(*mux, 1, 0, false), "compat keeps the shared sequence space");
+    const auto blocks = A::TakeFeedback(*mux, true);
+    Require(blocks.size() == 1 && blocks[0].connection_id == 0 && blocks[0].largest == 9,
+        "compat emits the global ACK");
+}
+
+void TestAckRefusalAndCursorWrap() {
+    using A = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::HoldFeedback(*mux, 12);
+    for (int i = 0; i < PPP_MUX_TX_CTRL_MAX_FRAMES; ++i) {
+        Require(A::PostControl(*mux, true), "fill with non-evictable controls");
+    }
+    for (std::uint32_t cid = 17; cid; --cid) A::NoteAck(*mux, cid, 1);
+    A::NoteAck(*mux, 13, 3);
+    Require(A::TakeFeedback(*mux, true).empty() && A::PendingAcks(*mux, 17, 12, false),
+        "rejected feedback must not consume a turn");
+    const auto first = A::TakeFeedback(*mux, true);
+    Require(first.size() == 8 && A::PendingAcks(*mux, 9, 3, true), "cursor wraps inside one packet");
+    Require(first[0].ranges.size() == 2 && first[0].largest == 3, "coalesced disjoint receipts");
+    const auto second = A::TakeFeedback(*mux, false);
+    Require(second.size() == 8 && A::PendingAcks(*mux, 1, 11, true), "partial ACK bypasses delay");
+    for (std::size_t i = 0; i < 8; ++i) {
+        Require(first[i].connection_id == (12 + i) % 17 + 1 && second[i].connection_id == 4 + i,
+            "each waiting CID has exactly one turn");
+    }
+    A::ReleaseAckSpace(*mux, 12);
+    Require(A::PendingAcks(*mux, 0, 11, false), "reset the last unreported CID");
+    A::NoteAck(*mux, 12, 7);
+    Require(A::TakeFeedback(*mux, false).empty(), "new receipt can coalesce again");
+    const auto last = A::TakeFeedback(*mux, true);
+    Require(last.size() == 1 && last[0].largest == 7 && last[0].ranges.size() == 1,
+        "reused CID has no old ranges");
+}
+
+void TestFullQueuePreservesFeedback(bool critical) {
+    using A = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::HoldFeedback(*mux, 0);
+    A::NoteAck(*mux, 1, 17);
+    A::NoteAck(*mux, 2, 19);
+    A::FlushAck(*mux, 0, 0, false);
+    Require(A::PendingAcks(*mux, 0, 2, false), "two spaces queued in one ACK");
+    for (int i = 1; i < PPP_MUX_TX_CTRL_MAX_FRAMES; ++i) {
+        Require(A::PostControl(*mux, true), "fill remaining control slots");
+    }
+    if (critical) {
+        A::ReleaseAckSpace(*mux, 2);
+        Require(A::PostControl(*mux, true), "SYN may displace feedback");
+        Require(A::PendingAcks(*mux, 1, 2, true), "replay only the displaced live space");
+        Require(A::TakeFeedback(*mux, false).empty(), "all queued controls are critical");
+    }
+    else {
+        A::HoldFeedback(*mux, 2);
+        A::NoteAck(*mux, 3, 21);
+        const auto old = A::TakeFeedback(*mux, true);
+        Require(old.size() == 2 && old[0].connection_id == 1 && old[1].connection_id == 2,
+            "new feedback must not replace unrelated queued ACKs");
+        Require(A::PendingAcks(*mux, 1, 2, false), "rejected ACK keeps its turn");
+    }
+    const auto next = A::TakeFeedback(*mux, false);
+    Require(next.size() == 1 && next[0].connection_id == (critical ? 1u : 3u) &&
+        next[0].largest == (critical ? 17u : 21u), "first free slot resumes feedback without new traffic");
+    Require(A::TakeFeedback(*mux, true).empty(), "no duplicate or retired feedback");
+}
+
+void TestAckPostDoesNotConsumeReusedCid() {
+    using A = vmux::vmux_net_test_access;
+    bool evicted = false;
+    auto mux = MakeMux();
+    A::ConfigureFlowV2(*mux, 65536, 1000);
+    A::EnableFlowReliability(*mux);
+    A::HoldFeedback(*mux, 0);
+    Require(A::PostControl(*mux, false, [&](bool ok) {
+        if (ok) return;
+        evicted = true;
+        A::InjectAck(*mux, 55, 1, 1, 701); // reuses receive scratch during the post
+        A::ReleaseAckSpace(*mux, 1);
+        A::NoteAck(*mux, 1, 7);
+        A::FlushAck(*mux, 0, 0, false); // cannot submit the same batch recursively
+    }), "queue a replaceable control");
+    for (int i = 1; i < PPP_MUX_TX_CTRL_MAX_FRAMES; ++i) {
+        Require(A::PostControl(*mux, true), "fill critical controls");
+    }
+    A::NoteAck(*mux, 1, 99);
+    A::NoteAck(*mux, 2, 11);
+    const auto old = A::TakeFeedback(*mux, true);
+    Require(evicted && old.size() == 2 && old[0].largest == 99, "eviction ran during submission");
+    Require(A::PendingAcks(*mux, 1, 2, true), "consume only the unchanged CID");
+    const auto fresh = A::TakeFeedback(*mux, false);
+    Require(fresh.size() == 1 && fresh[0].connection_id == 1 && fresh[0].largest == 7,
+        "recycled CID must submit its own receipt");
 }
 
 void TestCtrlOverflowSettlesWaiter(bool evict) {
@@ -3042,6 +3200,46 @@ void TestIntentCarrierRecoveryAndDuplicateDelivery() {
         "do not replace a primary subchannel that shares the control transport");
 }
 
+// With no reliability timer armed, the carrier's own write completions
+// must make progress after queue saturation. No new data, PTO or extra ACK.
+void TestControlCreditDrainsFeedbackBacklog() {
+    using A = vmux::vmux_net_test_access;
+    auto receiver = MakeMux(), sender = MakeMux();
+    A::ConfigureFlowV2(*receiver, 65536, 1000);
+    A::ConfigureFlowV2(*sender, 65536, 1000);
+    A::EnableFlowReliability(*receiver);
+    A::EnableFlowReliability(*sender);
+    constexpr std::uint32_t slots = PPP_MUX_TX_CTRL_MAX_FRAMES * PPP_MUX_ACK_MAX_BLOCKS;
+    constexpr std::uint32_t flows = slots + 17;
+    A::RunOnStrandVoid(*sender, [&]() {
+        for (std::uint32_t cid = 1; cid <= flows; ++cid) {
+            Require(A::TrackSentFlow(*sender, cid, 1, 41, 1000), "retain one frame per space");
+        }
+    });
+    A::RunOnStrandVoid(*receiver, [&]() {
+        A::HoldFeedback(*receiver, 0);
+        for (std::uint32_t cid = 1; cid <= flows; ++cid) A::NoteAck(*receiver, cid, 1);
+        for (int i = 0; i <= PPP_MUX_TX_CTRL_MAX_FRAMES; ++i) A::FlushAck(*receiver, 0, 0, false);
+    });
+    Require(A::PendingAcks(*receiver, flows - slots, slots, true), "full queue preserves the unsent suffix");
+
+    auto link = A::MakeDeadLink(true);
+    auto carrier = std::make_shared<SchedulerTestTransport>();
+    auto wire = std::make_shared<CaptureTransmission>(
+        receiver->get_context(), receiver->get_strand(), receiver->AppConfiguration);
+    carrier->transmission = wire;
+    link->connection = carrier;
+    link->id_ = 1;
+    A::AttachLink(*receiver, link);
+    Require(A::ProcessTxAll(*receiver), "reopen control credit");
+    DrainContext(receiver);
+    Require(wire->frames.size() == (flows + PPP_MUX_ACK_MAX_BLOCKS - 1) / PPP_MUX_ACK_MAX_BLOCKS,
+        "write completions drain the entire feedback backlog");
+    A::Deliver(*sender, wire->frames);
+    Require(A::RtxBytes(*sender) == 0 && A::PendingAcks(*receiver, 0, flows, false),
+        "every flow recovered credit without another inbound frame");
+}
+
 void TestCarrierLossReplaysLastAckWithoutNewData() {
     using Access = vmux::vmux_net_test_access;
     auto receiver = MakeMux(), sender = MakeMux();
@@ -3596,6 +3794,16 @@ void TestPathRuntimeStatsAggregateCarriersByStablePathId() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--ack-feedback") == 0) {
+            TestAckResetRetiresOnlyItsSequenceSpace();
+            TestAckRefusalAndCursorWrap();
+            TestAckPostDoesNotConsumeReusedCid();
+            TestFullQueuePreservesFeedback(false);
+            TestFullQueuePreservesFeedback(true);
+            TestControlCreditDrainsFeedbackBacklog();
+            std::cout << "vmux_ack_feedback_test: ok" << std::endl;
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--drr-backpressure") == 0) {
             TestDrrInteractiveProbePreservesTurns();
             TestDrrParkAndResumeMultipleTurns();
@@ -3658,6 +3866,12 @@ int main(int argc, char** argv) {
         TestGracefulShrinkOrphansProtocolOutstandingBeforeIdReuse();
         TestWriteCreditIncludesWritesPostedToCarrier();
         TestCoupledWriteSurvivesLastCarrierFailure();
+        TestAckResetRetiresOnlyItsSequenceSpace();
+        TestAckRefusalAndCursorWrap();
+        TestAckPostDoesNotConsumeReusedCid();
+        TestFullQueuePreservesFeedback(false);
+        TestFullQueuePreservesFeedback(true);
+        TestControlCreditDrainsFeedbackBacklog();
         TestCarrierLossReplaysLastAckWithoutNewData();
         TestChurnRepairPrecedesFreshDataOnReturnedCredit();
         TestLateAckAfterShrinkDoesNotUpdateReplacementLinkMetrics();

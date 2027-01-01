@@ -1448,11 +1448,10 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             }
             rtx_.Clear();
             ack_trackers_.clear();
+            ack_blocks_.clear();
             ack_pending_cids_.clear();
-            ack_partial_pending_ = false;
+            reset_ack_batch();
             ack_block_cursor_ = 0;
-            ack_pending_count_ = 0;
-            ack_first_pending_tick_ = 0;
             srtt_ms_ = 0;
             fec_encoder_.Reset(now_tick());
             fec_groups_.clear();
@@ -2074,7 +2073,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             // parked on its send window, no new data will trigger another ACK.
             for (const auto& [cid, tracker] : ack_trackers_) {
                 if (!tracker.empty()) {
-                    ack_pending_cids_.emplace(cid);
+                    ack_pending_cids_.note(cid);
                 }
             }
             ack_partial_pending_ = !ack_pending_cids_.empty();
@@ -2715,6 +2714,13 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 tx_link_offer(linklayer);
                 if (!process_tx_all_packets()) {
                     on_link_exit(linklayer, "tx_drain_failed");
+                }
+                else if ((ack_partial_pending_ || ack_queue_blocked_) && tx_ctrl_queue_.empty()) {
+                    // One feedback frame per returned write credit, after
+                    // ordinary scheduling. A parked peer cannot send more
+                    // input to trigger the next batch; do not wait a tick
+                    // per eight CIDs or refill an already busy control queue.
+                    maybe_send_ack(now_tick(), false);
                 }
             },
             [self, linklayer, completion, write]() noexcept {
@@ -3917,6 +3923,62 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         }
     }
 
+    void vmux_net::pending_ack_index::note(uint32_t cid) noexcept {
+        if (spill.empty()) {
+            auto it = std::lower_bound(batch.begin(), batch.end(), cid,
+                [](const slot& item, uint32_t id) { return item.cid < id; });
+            if (it != batch.end() && it->cid == cid) {
+                it->refreshed = true;
+                return;
+            }
+            if (batch.size() < (size_t)PPP_MUX_ACK_MAX_BLOCKS * 8) {
+                batch.insert(it, slot{cid, true});
+                return;
+            }
+            for (const auto& item : batch) spill.emplace_hint(spill.end(), item.cid, item.refreshed);
+            batch.clear();
+        }
+        spill[cid] = true;
+    }
+
+    bool vmux_net::pending_ack_index::erase(uint32_t cid, bool submitted) noexcept {
+        if (spill.empty()) {
+            auto it = std::find_if(batch.begin(), batch.end(), [cid](const slot& v) { return v.cid == cid; });
+            if (it == batch.end() || (submitted && it->refreshed)) return false;
+            batch.erase(it);
+        }
+        else {
+            auto it = spill.find(cid);
+            if (it == spill.end() || (submitted && it->second)) return false;
+            spill.erase(it);
+        }
+        return true;
+    }
+
+    size_t vmux_net::pending_ack_index::select(uint32_t cursor, uint32_t* ids) noexcept {
+        const auto count = std::min(size(), (size_t)PPP_MUX_ACK_MAX_BLOCKS);
+        if (spill.empty()) {
+            auto it = std::upper_bound(batch.begin(), batch.end(), cursor,
+                [](uint32_t id, const slot& v) { return id < v.cid; });
+            for (size_t i = 0; i < count; ++i) {
+                if (it == batch.end()) it = batch.begin();
+                ids[i] = it->cid;
+                it->refreshed = false;
+                ++it;
+            }
+        }
+        else {
+            auto it = spill.upper_bound(cursor);
+            for (size_t i = 0; i < count; ++i) {
+                if (it == spill.end()) it = spill.begin();
+                ids[i] = it->first;
+                it->second = false;
+                ++it;
+            }
+        }
+        return count;
+    }
+
     void vmux_net::note_ack_pending(uint32_t connection_id, uint32_t seq, uint64_t now) noexcept {
         if (!reliability_on_) {
             return;
@@ -3928,71 +3990,73 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             return; // Bound tracker growth from forged connection ids.
         }
         ppp::app::mux::MuxAckTracker& tracker = ack_trackers_[key_cid];
+        // A burst on an already pending CID needs no further tree lookups,
+        // except when a synchronous post could consume an earlier snapshot.
+        if (ack_posting_ || !tracker.HasUnreported()) ack_pending_cids_.note(key_cid);
         const bool full_pending_block = tracker.Add(seq, (size_t)PPP_MUX_ACK_MAX_RANGES);
         if (ack_pending_count_ == 0) {
             ack_first_pending_tick_ = now;
         }
         ack_pending_count_++;
-        ack_pending_cids_.emplace(key_cid);
         maybe_send_ack(now, full_pending_block && tx_ctrl_queue_.empty());
     }
 
+    void vmux_net::requeue_displaced_ack(const tx_packet& packet) noexcept {
+        // SYN and other critical controls may preempt an ACK. Its CIDs need
+        // not occur in any newer packet. Replay the current ranges of live
+        // spaces, not the old wire image (which can include a retired CID).
+        if (!reliability_on_ || packet.length <= (int)sizeof(vmux_hdr)) return;
+        if (!ppp::app::mux::DecodeMuxAckFrame(packet.buffer.get() + sizeof(vmux_hdr),
+            packet.length - sizeof(vmux_hdr), PPP_MUX_ACK_MAX_BLOCKS, PPP_MUX_ACK_MAX_RANGES, ack_blocks_)) return;
+        for (const auto& block : ack_blocks_) {
+            const auto it = ack_trackers_.find(block.connection_id);
+            if (it == ack_trackers_.end() || it->second.empty()) continue;
+            ack_pending_cids_.note(block.connection_id);
+            ack_partial_pending_ = true;
+        }
+    }
+
+    void vmux_net::reset_ack_batch() noexcept {
+        ack_queue_blocked_ = false;
+        ack_partial_pending_ = !ack_pending_cids_.empty();
+        ack_pending_count_ = 0;
+        ack_first_pending_tick_ = 0;
+    }
+
     void vmux_net::maybe_send_ack(uint64_t now, bool force) noexcept {
-        const bool has_pending_blocks = !ack_pending_cids_.empty();
-        if (!reliability_on_ || !base_.established_ ||
-            (ack_pending_count_ == 0 && !has_pending_blocks)) {
+        if (!reliability_on_ || !base_.established_ || ack_posting_ || ack_pending_cids_.empty()) {
             return;
+        }
+        // A full control queue refused the previous snapshot. Do not encode
+        // it or scan the same queue again until there is space to advance.
+        if (ack_queue_blocked_) {
+            if (tx_ctrl_queue_.size() >= (size_t)PPP_MUX_TX_CTRL_MAX_FRAMES) return;
+            ack_queue_blocked_ = false;
+            force = true;
         }
         if (!force && !ack_partial_pending_ && ack_pending_count_ < 2 &&
             (now - ack_first_pending_tick_) < ack_delay_ms_) {
             return;
         }
 
-        // ACK coalescing is bypassed while a previous frame could only carry a
-        // subset of the pending flow sequence spaces. Otherwise an unordered-map
-        // iteration would repeatedly ACK the same first block set and starve the
-        // remaining flows until the retransmit window filled.
+        // A previous frame could only carry a subset of the pending spaces.
+        // Do not make the rest pay a fresh coalescing delay for each turn.
         if (!force && !ack_partial_pending_ && ack_last_sent_tick_ > 0 &&
             (now - ack_last_sent_tick_) < std::max<uint64_t>(ack_delay_ms_ / 2, 1)) {
             return;
         }
 
-        std::vector<uint32_t> pending_ids;
-        pending_ids.reserve(ack_pending_cids_.size());
-        for (const uint32_t cid : ack_pending_cids_) {
-            const auto found = ack_trackers_.find(cid);
-            if (found != ack_trackers_.end() && !found->second.empty()) {
-                pending_ids.emplace_back(cid);
-            }
-        }
-        if (pending_ids.empty()) {
-            ack_pending_cids_.clear();
-            ack_pending_count_ = 0;
-            ack_partial_pending_ = false;
-            ack_first_pending_tick_ = 0;
-            return;
-        }
-        std::sort(pending_ids.begin(), pending_ids.end());
-
-        std::vector<uint32_t> selected_ids;
-        ppp::app::mux::SelectMuxAckBlockIds(pending_ids, ack_block_cursor_,
-            (size_t)PPP_MUX_ACK_MAX_BLOCKS, selected_ids);
-        ppp::app::mux::MuxAckBlock blocks[PPP_MUX_ACK_MAX_BLOCKS];
-        size_t block_count = 0;
-        for (const uint32_t cid : selected_ids) {
-            const auto found = ack_trackers_.find(cid);
-            if (found == ack_trackers_.end() || found->second.empty()) continue;
-            ppp::app::mux::MuxAckBlock& block = blocks[block_count++];
-            block.connection_id = cid;
-            block.largest = found->second.largest();
-            block.ranges = found->second.ranges();
-        }
-        if (block_count == 0) {
-            ack_pending_cids_.clear();
-            ack_pending_count_ = 0;
-            ack_partial_pending_ = false;
-            ack_first_pending_tick_ = 0;
-            return;
+        // The index contains only live spaces. Preserve just the IDs across
+        // post_internal; a nested receive may reuse the block storage.
+        uint32_t selected[PPP_MUX_ACK_MAX_BLOCKS];
+        const size_t block_count = ack_pending_cids_.select(ack_block_cursor_, selected);
+        if (ack_blocks_.size() < block_count) ack_blocks_.resize(block_count);
+        for (size_t i = 0; i < block_count; ++i) {
+            const auto& tracker = ack_trackers_.at(selected[i]);
+            auto& block = ack_blocks_[i];
+            block.connection_id = selected[i];
+            block.largest = tracker.largest();
+            tracker.CopyRanges(block.ranges);
         }
 
         // Return the ACK through the normal control-queue scheduler. ACK affinity
@@ -4001,13 +4065,14 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         // direction may itself be the busy one, so a pinned ACK can wait behind
         // bulk data and delay window release. Feedback is a control signal and
         // must stay free to use any live carrier with credit.
-        const size_t payload_cap = ppp::app::mux::MuxAckFrameMaxSize(
-            (size_t)PPP_MUX_ACK_MAX_BLOCKS, (size_t)PPP_MUX_ACK_MAX_RANGES);
+        const size_t payload_cap = ppp::app::mux::MuxAckFrameSize(
+            ack_blocks_.data(), block_count, (size_t)PPP_MUX_ACK_MAX_RANGES);
+        if (!payload_cap) return;
         std::shared_ptr<Byte> packet = make_byte_array((int)(sizeof(vmux_hdr) + payload_cap));
         if (NULLPTR == packet) return;
 
         const size_t payload_len = ppp::app::mux::EncodeMuxAckFrame(
-            blocks, block_count, packet.get() + sizeof(vmux_hdr), payload_cap,
+            ack_blocks_.data(), block_count, packet.get() + sizeof(vmux_hdr), payload_cap,
             (size_t)PPP_MUX_ACK_MAX_RANGES);
         if (payload_len == 0) return;
 
@@ -4021,18 +4086,19 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         ack_last_sent_tick_ = now;
         const auto feedback = packet_timing_frame(base_.server_or_client_, multipath_runtime_session_id_, 0,
             false, true, 0, 0, packet.get() + sizeof(vmux_hdr), payload_len);
-        if (feedback.writer) feedback.Event("ack_generated", trace_now_us(), 0, blocks, block_count);
-        if (!post_internal(packet, (int)(sizeof(vmux_hdr) + payload_len), false, null_ac)) return;
+        if (feedback.writer) feedback.Event("ack_generated", trace_now_us(), 0, ack_blocks_.data(), block_count);
+        // An evicted control completion can reset and reuse a CID, or
+        // request a replay. Do not consume receipts newer than this snapshot.
+        ack_posting_ = true;
+        const bool accepted = post_internal(packet, (int)(sizeof(vmux_hdr) + payload_len), false, null_ac);
+        ack_posting_ = false;
+        if (!accepted || base_.disposed_.load(std::memory_order_acquire)) return;
 
-        for (const uint32_t cid : selected_ids) {
-            const auto found = ack_trackers_.find(cid);
-            if (found != ack_trackers_.end()) found->second.MarkReported();
-            ack_pending_cids_.erase(cid);
+        for (size_t i = 0; i < block_count; ++i) {
+            if (ack_pending_cids_.erase(selected[i], true)) ack_trackers_.at(selected[i]).MarkReported();
         }
-        ack_block_cursor_ = selected_ids.back();
-        ack_partial_pending_ = !ack_pending_cids_.empty();
-        ack_pending_count_ = 0;
-        ack_first_pending_tick_ = 0;
+        ack_block_cursor_ = selected[block_count - 1];
+        reset_ack_batch();
         ppp::telemetry::Count("mux.ack.send", 1);
     }
 
@@ -4112,7 +4178,10 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             return;
         }
 
+        // Temporarily own the scratch: a completion can re-enter the strand
+        // and generate or consume feedback while we are processing a block.
         std::vector<ppp::app::mux::MuxAckBlock> blocks;
+        blocks.swap(ack_blocks_);
         if (!ppp::app::mux::DecodeMuxAckFrame((const uint8_t*)buffer, (size_t)std::max(0, buffer_size),
             (size_t)PPP_MUX_ACK_MAX_BLOCKS, (size_t)PPP_MUX_ACK_MAX_RANGES, blocks)) {
             // Malformed feedback: drop the frame, never kill the session.
@@ -4185,6 +4254,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             false, true, 0, 0, buffer, static_cast<size_t>(buffer_size));
         if (feedback.writer) feedback.Event("credit_release", trace_now_us(),
             static_cast<int>(rtx_bytes_before - rtx_.bytes()), blocks.data(), blocks.size());
+        blocks.swap(ack_blocks_);
 
         for (const auto& link : rx_links_) {
             if (!link || !link->path_estimator_) continue;
@@ -4621,11 +4691,13 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             // carrier before the probe expired. Reassert the receive ranges on
             // a survivor even if the peer has no remaining credit to send data.
             for (const auto& [cid, tracker] : ack_trackers_) {
-                ack_pending_cids_.insert(cid);
+                ack_pending_cids_.note(cid);
             }
-            ack_pending_count_ = static_cast<uint32_t>(ack_pending_cids_.size());
-            ack_first_pending_tick_ = now;
-            maybe_send_ack(now, true);
+            if (!ack_pending_cids_.empty()) {
+                ack_pending_count_ = static_cast<uint32_t>(ack_pending_cids_.size());
+                ack_first_pending_tick_ = now;
+                maybe_send_ack(now, true);
+            }
         }
 
         for (auto& [cid, opening] : intent_opening_frames_) {
@@ -4764,6 +4836,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             }
             rtx_.EraseCid(connection_id);
             ack_trackers_.erase(connection_id);
+            if (ack_pending_cids_.erase(connection_id) && ack_pending_cids_.empty()) {
+                reset_ack_batch();
+            }
         }
         if (!fec_on_) {
             return;
@@ -5299,8 +5374,11 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 for (auto it = tx_ctrl_queue_.begin(); it != tx_ctrl_queue_.end(); ++it) {
                     const vmux_hdr* fh = (const vmux_hdr*)it->buffer.get();
                     const Byte fcmd = fh->cmd;
-                    // Only drop feedback/keepalive frames, never SYN/FIN/mode_set.
-                    if (fcmd == cmd_ack || fcmd == cmd_keep_alived) {
+                    // Feedback for one flow cannot supersede an unrelated
+                    // flow's only ACK. Wait for a slot rather than rotating
+                    // through a full queue of undelivered feedback.
+                    if (fcmd == cmd_keep_alived || (fcmd == cmd_ack && h->cmd != cmd_ack)) {
+                        if (fcmd == cmd_ack) requeue_displaced_ack(*it);
                         evicted = std::move(it->completion);
                         tx_ctrl_queue_.erase(it);
                         dropped = true;
@@ -5308,7 +5386,8 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                     }
                 }
                 if (!dropped) {
-                    // All queued frames are critical (SYN/FIN); reject the new one.
+                    // No eligible victim. A generated ACK is still pending.
+                    if (h->cmd == cmd_ack) ack_queue_blocked_ = true;
                     finish_tx_completion(completion, false);
                     return false;
                 }

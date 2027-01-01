@@ -106,6 +106,7 @@ public:
         return oldest->last_observation > reported_at_;
     }
 
+    bool HasUnreported() const noexcept { return observation_ != reported_at_ && !empty(); }
     void MarkReported() noexcept { reported_at_ = observation_; }
 
     bool empty() const noexcept { return ranges_.empty(); }
@@ -115,6 +116,10 @@ public:
     /** Highest tracked sequence; 0 when empty. */
     std::uint32_t largest() const noexcept {
         return ranges_.empty() ? 0 : ranges_.back().end;
+    }
+
+    void CopyRanges(std::vector<MuxAckRange>& out) const {
+        out.assign(ranges_.begin(), ranges_.end());
     }
 
     std::vector<MuxAckRange> ranges() const {
@@ -148,9 +153,22 @@ inline std::size_t MuxAckFrameMaxSize(std::size_t max_blocks, std::size_t max_ra
     return 1 + max_blocks * (9 + max_ranges * 8);
 }
 
+/** Exact payload size, or zero if a count cannot be represented on the wire. */
+inline std::size_t MuxAckFrameSize(
+    const MuxAckBlock* blocks, std::size_t block_count, std::size_t max_ranges_per_block) noexcept {
+    if (!blocks || !block_count || block_count > 255) return 0;
+    std::size_t need = 1;
+    for (std::size_t b = 0; b < block_count; ++b) {
+        const auto count = std::min(blocks[b].ranges.size(), max_ranges_per_block);
+        if (!count || count > 255) return 0;
+        need += 9 + count * 8;
+    }
+    return need;
+}
+
 /**
  * Encode ACK blocks into @p out.
- * @return Payload length, or 0 when @p cap is insufficient (caller must not send).
+ * @return Payload length, or 0 for invalid counts or insufficient capacity.
  */
 inline std::size_t EncodeMuxAckFrame(
     const MuxAckBlock* blocks,
@@ -158,20 +176,8 @@ inline std::size_t EncodeMuxAckFrame(
     std::uint8_t* out,
     std::size_t cap,
     std::size_t max_ranges_per_block) noexcept {
-    if (nullptr == out || block_count > 255) {
-        return 0;
-    }
-
-    std::size_t need = 1;
-    for (std::size_t b = 0; b < block_count; ++b) {
-        const std::size_t range_count = blocks[b].ranges.size() < max_ranges_per_block
-            ? blocks[b].ranges.size()
-            : max_ranges_per_block;
-        need += 9 + range_count * 8;
-    }
-    if (cap < need) {
-        return 0;
-    }
+    const auto need = MuxAckFrameSize(blocks, block_count, max_ranges_per_block);
+    if (!out || !need || cap < need) return 0;
 
     std::uint8_t* w = out;
     *w++ = static_cast<std::uint8_t>(block_count);
@@ -189,9 +195,7 @@ inline std::size_t EncodeMuxAckFrame(
         *w++ = static_cast<std::uint8_t>(largest & 0xFF);
 
         const std::vector<MuxAckRange>& ranges = block.ranges;
-        std::size_t range_count = ranges.size() < max_ranges_per_block
-            ? ranges.size()
-            : max_ranges_per_block;
+        const auto range_count = std::min(ranges.size(), max_ranges_per_block);
         // Send the NEWEST ranges when capped: they carry the loss signal.
         const std::size_t first = ranges.size() - range_count;
         *w++ = static_cast<std::uint8_t>(range_count);
@@ -225,25 +229,29 @@ inline bool DecodeMuxAckFrame(
     std::size_t max_blocks,
     std::size_t max_ranges,
     std::vector<MuxAckBlock>& out) noexcept {
-    out.clear();
     if (nullptr == p || len < 1) {
+        out.clear();
         return false;
     }
 
     const std::uint8_t block_count = *p++;
     --len;
     if (block_count == 0 || block_count > max_blocks) {
+        out.clear();
         return false;
     }
 
+    // Keep range storage for recurring blocks. On any malformed field,
+    // discard the whole batch before the caller can act on partial credit.
     out.reserve(block_count);
+    out.resize(block_count);
     for (std::size_t b = 0; b < block_count; ++b) {
         if (len < 9) {
             out.clear();
             return false;
         }
 
-        MuxAckBlock block;
+        auto& block = out[b];
         block.connection_id =
             (static_cast<std::uint32_t>(p[0]) << 24) |
             (static_cast<std::uint32_t>(p[1]) << 16) |
@@ -263,6 +271,7 @@ inline bool DecodeMuxAckFrame(
             return false;
         }
 
+        block.ranges.clear();
         block.ranges.reserve(range_count);
         for (std::size_t r = 0; r < range_count; ++r) {
             MuxAckRange range;
@@ -285,8 +294,6 @@ inline bool DecodeMuxAckFrame(
             }
             block.ranges.push_back(range);
         }
-
-        out.push_back(std::move(block));
     }
 
     if (len != 0) {

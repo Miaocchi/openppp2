@@ -809,8 +809,12 @@ namespace vmux {
          */
         /** @brief Record one received reliable frame for ACK generation (strand-affine). */
         void                                                                        note_ack_pending(uint32_t connection_id, uint32_t seq, uint64_t now) noexcept;
+        /** @brief Reset coalescing after an ACK or retirement of the last pending space. */
+        void                                                                        reset_ack_batch() noexcept;
         /** @brief Emit a cmd_ack frame when the delayed-ACK policy says so (strand-affine). */
         void                                                                        maybe_send_ack(uint64_t now, bool force) noexcept;
+        /** @brief Re-arm live ACK spaces displaced by a higher-priority control frame. */
+        void                                                                        requeue_displaced_ack(const tx_packet& packet) noexcept;
         /** @brief Process an inbound cmd_ack payload: release acked frames, drive fast retransmit. */
         void                                                                        packet_input_ack(Byte* buffer, int buffer_size, uint64_t now) noexcept;
         /** @brief Process an inbound cmd_fec payload: cache the group, attempt single-loss recovery. */
@@ -1201,7 +1205,23 @@ namespace vmux {
         uint32_t                                                                    ack_pending_count_ = 0;      ///< Reliable frames received since the last emitted ACK.
         uint64_t                                                                    ack_first_pending_tick_ = 0; ///< Tick the oldest un-ACKed frame arrived (delayed-ACK base).
         uint64_t                                                                    ack_last_sent_tick_ = 0;    ///< Tick the last ACK frame was emitted (suppresses redundant immediate ACKs).
-        vmux::unordered_set<uint32_t>                                               ack_pending_cids_; ///< Sequence spaces not yet included in a successful ACK frame.
+        std::vector<ppp::app::mux::MuxAckBlock>                                     ack_blocks_; ///< Strand scratch for at most one bounded ACK payload.
+        // Small bursts share a contiguous batch. Promote larger ones to
+        // a tree until drained, bounding the cost of inserting or erasing.
+        struct pending_ack_index {
+            struct slot { uint32_t cid; bool refreshed; };
+            std::vector<slot> batch;
+            vmux::map<uint32_t, bool> spill;
+
+            bool empty() const noexcept { return batch.empty() && spill.empty(); }
+            size_t size() const noexcept { return batch.size() + spill.size(); }
+            void clear() noexcept { batch.clear(); spill.clear(); }
+            void note(uint32_t cid) noexcept;
+            bool erase(uint32_t cid, bool submitted = false) noexcept;
+            size_t select(uint32_t cursor, uint32_t* ids) noexcept;
+        }                                                                           ack_pending_cids_;
+        bool                                                                        ack_posting_ = false; ///< A control post may synchronously complete another write.
+        bool                                                                        ack_queue_blocked_ = false; ///< Await an actual control slot after rejection.
         bool                                                                        ack_partial_pending_ = false; ///< More ACK blocks remain after the last successful frame.
         uint32_t                                                                    ack_block_cursor_ = 0; ///< Last sequence space included in an ACK frame.
         uint64_t                                                                    srtt_ms_ = 0;              ///< Smoothed RTT estimate in ms (0 = no sample yet).

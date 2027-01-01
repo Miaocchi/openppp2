@@ -721,7 +721,7 @@ IF(ENABLE_VMUX_CHURN_TEST)
     TARGET_LINK_LIBRARIES(vmux_net_churn_integration_test openppp2_lib)
     IF(PLATFORM_SYSTEM_LINUX)
         TARGET_LINK_OPTIONS(vmux_net_churn_integration_test PRIVATE
-            "-Wl,--exclude-libs,ALL")
+            "-Wl,--no-export-dynamic,--exclude-libs,libopenppp2_lib.a:libxtcp_static.a")
     ENDIF()
     ADD_TEST(NAME vmux_net_churn_integration_test COMMAND vmux_net_churn_integration_test)
 ENDIF()

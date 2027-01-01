@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <unordered_map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -134,7 +135,10 @@ public:
                 hint = frames.lower_bound(key);
                 if (hint != frames.end() && hint->first == key) return true;
             }
-            retained = &*frames.try_emplace(hint, key);
+            // The search above already ruled out duplicates. Construct the
+            // frame once at the known position without a second key lookup.
+            retained = &*frames.emplace_hint(hint, std::piecewise_construct,
+                std::forward_as_tuple(key), std::tuple<>());
             AddLinkBytes(link_id, charge);
             flight.bytes += charge;
         } catch (...) {
