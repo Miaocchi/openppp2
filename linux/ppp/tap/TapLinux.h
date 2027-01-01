@@ -146,9 +146,7 @@ namespace ppp
             static bool                                                             DeleteAllRoutes(const ppp::function<ppp::string(ppp::net::native::RouteEntry&)>& interface_name, std::shared_ptr<ppp::net::native::RouteInformationTable> rib) noexcept;
             static std::shared_ptr<ppp::net::native::RouteInformationTable>         FindAllDefaultGatewayRoutes(const ppp::unordered_set<uint32_t>& bypass_gws) noexcept;
             static bool                                                             TryFindAllDefaultGatewayRoutes(const ppp::unordered_set<uint32_t>& bypass_gws, std::shared_ptr<ppp::net::native::RouteInformationTable>& routes) noexcept;
-#if defined(_ANDROID)   
             static std::shared_ptr<ITap>                                            From(const std::shared_ptr<boost::asio::io_context>& context, const ppp::string& id, void* tun, uint32_t address, uint32_t gw, uint32_t mask, bool promisc, bool hosted_network) noexcept;
-#endif  
 
         private:    
             static void                                                             InitialSockAddrIn(struct sockaddr* sa, in_addr_t addr) noexcept;
@@ -159,7 +157,7 @@ namespace ppp
 
         private:    
             static int                                                              OpenDriver(const char* ifrName) noexcept;
-            void                                                                    Finalize() noexcept;
+            void                                                                    Finalize() noexcept override;
             bool                                                                    Ssmt(const std::shared_ptr<boost::asio::io_context>& context, int fd, const std::shared_ptr<Byte>& buffer, const std::shared_ptr<boost::asio::posix::stream_descriptor>& sd) noexcept;
             ssize_t                                                                 WriteTunFrame(int fd, const uint8_t* frame, size_t frame_size) noexcept;
             ssize_t                                                                 WriteGsoFrameLocked(const uint8_t* frame, size_t frame_size) noexcept;
@@ -195,6 +193,9 @@ namespace ppp
             bool                                                                    promisc_            = false;
             std::atomic<int>                                                        disposed_           = FALSE; 
             std::atomic<int>                                                        tun_write_failed_   = FALSE;
+            // Serializes native writes with descriptor close so a write that
+            // already passed the disposed_ check cannot race Finalize().
+            std::mutex                                                              output_mutex_;
             ppp::vector<boost::asio::ip::address>                                   dns_addresses_;
             ppp::vector<std::shared_ptr<boost::asio::posix::stream_descriptor>/**/> tun_ssmt_sds_;
             int                                                                     tun_ssmt_fds_size_  = 0;

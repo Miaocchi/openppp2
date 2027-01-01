@@ -192,7 +192,7 @@ classDiagram
     ITap <|-- TapIos
 ```
 
-> **Note on Android**: Android uses `TapLinux` directly. The `TapLinux::From()` static factory (guarded by `#if defined(_ANDROID)`) wraps an existing TUN file descriptor supplied by the Android `VpnService`, rather than opening `/dev/tun` itself.
+> **Note on Android**: Android uses `TapLinux` directly. The `TapLinux::From()` static factory wraps an existing TUN file descriptor supplied by the Android `VpnService`, rather than opening `/dev/tun` itself. The same factory is available on desktop Linux for callers that already own a TUN fd.
 >
 > **Note on iOS**: iOS uses `TapIos`, which does not own a POSIX tunnel descriptor. `NEPacketTunnelFlow` supplies input packets and receives output through callbacks.
 

@@ -611,6 +611,10 @@ namespace ppp
 #if !defined(_WIN32)
             if (!ForkAllSsmt())
             {
+                tap->SetPacketInput(NULLPTR);
+                tap->Dispose();
+                StopAllSsmt();
+                Finalize();
                 return ppp::diagnostics::SetLastError(ppp::diagnostics::ErrorCode::RuntimeThreadStartFailed);
             }
 #endif  

@@ -96,17 +96,21 @@ namespace ppp
                 }
 
                 int reft = ntohs(iphdr->len);
-                if (len != reft)
+                if (reft < iphdr_hlen)
                 {
-                    /* Truncate the size of the IP messages. */
-                    if (reft > len)
-                    {
-                        iphdr->len = htons(len);
-                    }
-                    else
-                    {
-                        len = reft;
-                    }
+                    ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::NetworkPacketMalformed);
+                    return NULLPTR;
+                }
+                if (reft > len)
+                {
+                    /* Buffer is shorter than the header-claimed datagram. */
+                    ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::NetworkPacketMalformed);
+                    return NULLPTR;
+                }
+                if (reft < len)
+                {
+                    /* Keep header bytes intact; report the framed datagram length. */
+                    len = reft;
                 }
 
                 /* All ones (broadcast) or all zeroes (old skool broadcast). */

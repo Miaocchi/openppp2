@@ -29,7 +29,11 @@
 #include <ppp/net/IPEndPoint.h>
 #include <ppp/net/Ipep.h>
 #include <ppp/net/Socket.h>
+#include <ppp/tap/TunWriteError.h>
 #include <ppp/threading/Executors.h>
+
+#include <algorithm>
+#include <cstring>
 
 typedef ppp::net::IPEndPoint IPEndPoint;
 typedef ppp::net::Ipep       Ipep;
@@ -80,7 +84,12 @@ namespace ppp
          */
         static std::shared_ptr<boost::asio::posix::stream_descriptor> NewStreamFromHandle(boost::asio::io_context& context, void* handle) noexcept
         {
-            if (handle == INVALID_HANDLE_VALUE)
+#if defined(_WIN32)
+            if (NULLPTR == handle || handle == INVALID_HANDLE_VALUE)
+#else
+            const int native_fd = static_cast<int>(reinterpret_cast<std::intptr_t>(handle));
+            if (native_fd < 0)
+#endif
             {
                 ppp::telemetry::Log(Level::kDebug, "tap", "NewStreamFromHandle invalid handle");
                 ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::TunnelDeviceMissing);
@@ -160,6 +169,11 @@ namespace ppp
             }
 #else
             _stream = NewStreamFromHandle(*_context, tun);
+            if (NULLPTR != _stream && _stream->is_open())
+            {
+                boost::system::error_code ec;
+                _stream->non_blocking(true, ec);
+            }
 #endif
         }
 
@@ -168,7 +182,7 @@ namespace ppp
          */
         ITap::~ITap() noexcept
         {
-            Finalize();
+            ITap::Finalize();
         }
 
         /**
@@ -177,6 +191,7 @@ namespace ppp
          */
         bool ITap::IsReady() noexcept
         {
+            std::shared_ptr<boost::asio::posix::stream_descriptor> stream = GetStream();
 #if defined(_WIN32)
             bool b = NULLPTR != _context;
             if (b)
@@ -188,15 +203,16 @@ namespace ppp
                 }
                 else
                 {
-                    b = NULLPTR != _stream;
+                    b = NULLPTR != stream;
                 }
             }
 #else
-            bool b = NULLPTR != _context && NULLPTR != _stream;
+            bool b = NULLPTR != _context && NULLPTR != stream;
 #endif
             if (b)
             {
                 void* h = _handle;
+#if defined(_WIN32)
                 if (NULLPTR == h)
                 {
                     return false;
@@ -206,6 +222,14 @@ namespace ppp
                 {
                     return false;
                 }
+#else
+                // POSIX file descriptors are valid at >= 0; stdin is fd 0.
+                const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(h));
+                if (fd < 0)
+                {
+                    return false;
+                }
+#endif
             }
             return b;
         }
@@ -382,6 +406,13 @@ namespace ppp
          */
         void ITap::Finalize() noexcept
         {
+            _write_failed.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> scope(_write_mutex);
+                _write_queue.clear();
+                _write_in_progress = false;
+            }
+
             std::shared_ptr<boost::asio::posix::stream_descriptor> stream;
             {
                 std::lock_guard<std::mutex> scope(_stream_mutex);
@@ -472,13 +503,41 @@ namespace ppp
                         return;
                     }
 
-                    int len = std::max<int>(ec ? -1 : sz, -1);
-                    if (len > 0)
+                    const bool eof = (!ec && sz == 0) || ec == boost::asio::error::eof;
+                    if (eof)
                     {
-                        // Lab-only JSONL: successful kernel read completion count and bytes.
-                        ppp::diagnostics::datapath_perf::RecordTunRead(len);
-                        PacketInputEventArgs e{ _packet, len };
-                        OnInput(e);
+                        ppp::telemetry::Log(Level::kDebug, "tap", "Read loop stopped: peer closed");
+                        Finalize();
+                        return;
+                    }
+
+                    if (ec)
+                    {
+                        const bool transient =
+                            ec == boost::asio::error::would_block ||
+                            ec == boost::asio::error::try_again ||
+                            ec == boost::asio::error::interrupted ||
+                            ec == boost::system::errc::resource_unavailable_try_again ||
+                            ec == boost::system::errc::operation_would_block ||
+                            ec == boost::system::errc::interrupted;
+                        if (!transient)
+                        {
+                            ppp::telemetry::Log(Level::kDebug, "tap", "Read loop stopped: fatal read error");
+                            ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::TunnelReadFailed);
+                            Finalize();
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        int len = static_cast<int>(sz);
+                        if (len > 0)
+                        {
+                            // Lab-only JSONL: successful kernel read completion count and bytes.
+                            ppp::diagnostics::datapath_perf::RecordTunRead(len);
+                            PacketInputEventArgs e{ _packet, len };
+                            OnInput(e);
+                        }
                     }
 
                     AsynchronousReadPacketLoops();
@@ -530,7 +589,7 @@ namespace ppp
                 }
 
                 bool opened = stream->is_open();
-                if (!opened)
+                if (!opened || my->_write_failed.load(std::memory_order_acquire))
                 {
                     ppp::telemetry::Log(Level::kDebug, "tap", "Write failed: stream not open");
                     return ppp::diagnostics::SetLastError(ppp::diagnostics::ErrorCode::TunnelWriteFailed);
@@ -581,10 +640,11 @@ namespace ppp
         void ITap::DrainWriteQueue() noexcept
         {
             std::shared_ptr<boost::asio::posix::stream_descriptor> stream = GetStream();
-            if (NULLPTR == stream || !stream->is_open())
+            if (NULLPTR == stream || !stream->is_open() || _write_failed.load(std::memory_order_acquire))
             {
                 ppp::telemetry::Log(Level::kDebug, "tap", "Write queue drained: stream closed");
                 std::lock_guard<std::mutex> scope(_write_mutex);
+                _write_queue.clear();
                 _write_in_progress = false;
                 return;
             }
@@ -609,17 +669,67 @@ namespace ppp
                 ppp::diagnostics::datapath_perf::Scope write_scope;
                 boost::system::error_code ec;
                 const std::size_t sz = stream->write_some(boost::asio::buffer(packet.get(), front.second), ec);
-                if (ec == boost::asio::error::would_block)
+                if (ec == boost::asio::error::would_block ||
+                    ec == boost::asio::error::try_again ||
+                    ec == boost::asio::error::interrupted)
                 {
                     std::lock_guard<std::mutex> scope(_write_mutex);
                     _write_queue.push_front(std::move(front));
                     break;
                 }
-                if (!ec)
+                if (ec)
                 {
-                    // Lab-only JSONL: physical kernel-write completion bytes and post-to-completion time.
-                    ppp::diagnostics::datapath_perf::RecordTunWriteCompleted((int)sz, write_scope.Elapsed());
+                    const int err = ec.value();
+                    const TunWriteErrorKind kind = ClassifyTunWriteErrno(err);
+                    if (kind == TunWriteErrorKind::Retry || kind == TunWriteErrorKind::DropPacket)
+                    {
+                        if (kind == TunWriteErrorKind::Retry)
+                        {
+                            std::lock_guard<std::mutex> scope(_write_mutex);
+                            _write_queue.push_front(std::move(front));
+                            break;
+                        }
+                        if (--batch == 0)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    ppp::telemetry::Log(Level::kDebug, "tap", "Write queue aborted: fatal write error");
+                    ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::TunnelWriteFailed);
+                    Finalize();
+                    return;
                 }
+                if (sz == 0)
+                {
+                    ppp::telemetry::Log(Level::kDebug, "tap", "Write queue aborted: zero-length write");
+                    ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::TunnelWriteFailed);
+                    Finalize();
+                    return;
+                }
+                if (sz < static_cast<std::size_t>(front.second))
+                {
+                    const int remaining = front.second - static_cast<int>(sz);
+                    std::shared_ptr<Byte> rest = ppp::threading::BufferswapAllocator::MakeByteArray(BufferAllocator, remaining);
+                    if (NULLPTR == rest)
+                    {
+                        ppp::telemetry::Log(Level::kDebug, "tap", "Write queue aborted: short-write remainder allocation failed");
+                        ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::MemoryAllocationFailed);
+                        Finalize();
+                        return;
+                    }
+                    memcpy(rest.get(), packet.get() + sz, static_cast<std::size_t>(remaining));
+                    {
+                        std::lock_guard<std::mutex> scope(_write_mutex);
+                        _write_queue.push_front(std::make_pair(std::move(rest), remaining));
+                    }
+                    ppp::diagnostics::datapath_perf::RecordTunWriteCompleted((int)sz, write_scope.Elapsed());
+                    break;
+                }
+
+                // Lab-only JSONL: physical kernel-write completion bytes and post-to-completion time.
+                ppp::diagnostics::datapath_perf::RecordTunWriteCompleted((int)sz, write_scope.Elapsed());
                 if (--batch == 0)
                 {
                     break;
@@ -660,6 +770,21 @@ namespace ppp
                         if (ec == boost::system::errc::operation_canceled)
                         {
                             Finalize();
+                            return;
+                        }
+                        if (ec &&
+                            ec != boost::asio::error::would_block &&
+                            ec != boost::asio::error::try_again &&
+                            ec != boost::asio::error::interrupted)
+                        {
+                            const TunWriteErrorKind kind = ClassifyTunWriteErrno(ec.value());
+                            if (kind == TunWriteErrorKind::Fatal)
+                            {
+                                ppp::telemetry::Log(Level::kDebug, "tap", "Async write aborted: fatal write error");
+                                ppp::diagnostics::SetLastErrorCode(ppp::diagnostics::ErrorCode::TunnelWriteFailed);
+                                Finalize();
+                                return;
+                            }
                         }
 
                         DrainWriteQueue();

@@ -1957,6 +1957,12 @@ namespace ppp {
                 Socket::Closestream(sd);
                 ppp::telemetry::Gauge("tap.active_fds", (int64_t)tun_ssmt_fds_size_);
             }
+
+            // Latch output closed before the base stream releases the TUN fd.
+            // OutputInternal() keys off disposed_/tun_write_failed_, not ITap::_write_failed.
+            tun_write_failed_.store(TRUE, std::memory_order_release);
+            std::lock_guard<std::mutex> output_lock(output_mutex_);
+            ITap::Finalize();
         }
 
         namespace {
@@ -2400,11 +2406,28 @@ namespace ppp {
                     if (ec == boost::system::errc::operation_canceled) {
                         return;
                     }
-                    const int length = std::max<int>(ec ? -1 : sz, -1);
-                    if (length > 0) {
-                        ppp::diagnostics::datapath_perf::RecordTunRead(length);
-                        PacketInputEventArgs event{ vnet_read_buffer_.get(), length };
-                        OnInput(event);
+                    const bool eof = (!ec && sz == 0) || ec == boost::asio::error::eof;
+                    if (eof) {
+                        Finalize();
+                        return;
+                    }
+                    if (ec) {
+                        const bool transient =
+                            ec == boost::asio::error::would_block ||
+                            ec == boost::asio::error::try_again ||
+                            ec == boost::asio::error::interrupted;
+                        if (!transient) {
+                            Finalize();
+                            return;
+                        }
+                    }
+                    else {
+                        const int length = static_cast<int>(sz);
+                        if (length > 0) {
+                            ppp::diagnostics::datapath_perf::RecordTunRead(length);
+                            PacketInputEventArgs event{ vnet_read_buffer_.get(), length };
+                            OnInput(event);
+                        }
                     }
                     if (disposed_.load() == FALSE) {
                         AsynchronousReadPacketLoops();
@@ -2945,6 +2968,7 @@ namespace ppp {
                 return false;
             }
 
+            std::lock_guard<std::mutex> output_lock(output_mutex_);
             int disposed = disposed_.load();
             if (disposed != FALSE) {
                 mergeability.CountTunOutputDisposed();
@@ -2954,8 +2978,16 @@ namespace ppp {
                 mergeability.CountTunOutputWriteFailed();
                 return false;
             }
+            if (!IsReady()) {
+                mergeability.CountTunOutputDisposed();
+                return false;
+            }
             // https://man7.org/linux/man-pages/man2/write.2.html
             int tun = static_cast<int>(reinterpret_cast<std::intptr_t>(GetHandle()));
+            if (tun < 0) {
+                mergeability.CountTunOutputDisposed();
+                return false;
+            }
             if (Ssmt()) {
                 int fd = ssmt_tls_.tun_fd_;
                 if (fd != -1) {
@@ -3472,7 +3504,6 @@ namespace ppp {
             return routes;
         }
 
-#if defined(_ANDROID)
         static bool ITAP_FROM_REQUIRED(
             const std::shared_ptr<boost::asio::io_context>& context,
             const ppp::string& id,
@@ -3481,7 +3512,8 @@ namespace ppp {
             uint32_t                                        gw,
             uint32_t                                        mask) noexcept
         {
-            if (tun == INVALID_HANDLE_VALUE)
+            const int tun_fd_required = static_cast<int>(reinterpret_cast<std::intptr_t>(tun));
+            if (tun_fd_required < 0)
             {
                 return false;
             }
@@ -3553,8 +3585,20 @@ namespace ppp {
             linux_tap->IsPromisc() = promisc;
             tap->GetInterfaceIndex() = interface_index;
 
+            if (!tap->IsReady())
+            {
+                // Stream construction failed after the caller handed us the fd.
+                // Release the native handle so the caller still owns/closes it,
+                // and do not return a live non-ready TAP object.
+                std::shared_ptr<boost::asio::posix::stream_descriptor> stream = linux_tap->GetStream();
+                if (NULLPTR != stream && stream->is_open())
+                {
+                    stream->release();
+                }
+                return NULLPTR;
+            }
+
             return linux_tap;
         }
-#endif
     }
 }
