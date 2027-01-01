@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <csignal>
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
@@ -103,6 +104,7 @@ extern "C" ssize_t __wrap_write(int fd, const void* buf, size_t count) {
 }
 
 int main() {
+    std::signal(SIGPIPE, SIG_IGN);
     auto context = std::make_shared<boost::asio::io_context>();
 
     {
@@ -255,6 +257,53 @@ int main() {
             from_context, "from-tap", reinterpret_cast<void*>(static_cast<std::intptr_t>(-1)),
             htonl(0x0a000002), htonl(0x0a000001), htonl(0xffffff00), false, false);
         Check(failed == nullptr, "TapLinux::From rejects invalid fd");
+    }
+
+    {
+        int race_pair[2] = {-1, -1};
+        Check(socketpair(AF_UNIX, SOCK_STREAM, 0, race_pair) == 0, "concurrent From() socketpair created");
+        auto race_context = std::make_shared<boost::asio::io_context>();
+        void* tun = reinterpret_cast<void*>(static_cast<std::intptr_t>(race_pair[0]));
+        auto race_tap = ppp::tap::TapLinux::From(
+            race_context, "race-tap", tun, htonl(0x0a000002), htonl(0x0a000001), htonl(0xffffff00), false, false);
+        Check(race_tap != nullptr && race_tap->IsReady(), "concurrent From() TAP is ready");
+        if (race_tap) {
+            Check(race_tap->Open(), "concurrent From() TAP opens");
+            Pump(*race_context, 20);
+            std::atomic<bool> stop_writer{false};
+            std::thread writer([&]() {
+                const char payload[] = "race-out";
+                while (!stop_writer.load(std::memory_order_relaxed)) {
+                    race_tap->Output(payload, static_cast<int>(sizeof(payload)));
+                }
+            });
+            close(race_pair[1]);
+            race_pair[1] = -1;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+            while (race_tap->IsReady() && std::chrono::steady_clock::now() < deadline) {
+                Pump(*race_context, 5);
+            }
+            stop_writer.store(true, std::memory_order_relaxed);
+            writer.join();
+            Check(!race_tap->IsReady(), "concurrent EOF closes the From() TAP");
+            g_watched_writes.store(0, std::memory_order_relaxed);
+            g_watched_fd.store(race_pair[0], std::memory_order_relaxed);
+            const char after_eof[] = "after-race";
+            Check(!race_tap->Output(after_eof, static_cast<int>(sizeof(after_eof))),
+                "concurrent Output fails after EOF");
+            Check(g_watched_writes.load(std::memory_order_relaxed) == 0,
+                "concurrent Output issues zero native writes after EOF");
+            g_watched_fd.store(-1, std::memory_order_relaxed);
+            CloseTap(race_tap, *race_context);
+            race_tap.reset();
+            Pump(*race_context, 10);
+        }
+        else {
+            close(race_pair[0]);
+        }
+        if (race_pair[1] >= 0) {
+            close(race_pair[1]);
+        }
     }
 #endif
 

@@ -193,6 +193,9 @@ namespace ppp
             bool                                                                    promisc_            = false;
             std::atomic<int>                                                        disposed_           = FALSE; 
             std::atomic<int>                                                        tun_write_failed_   = FALSE;
+            // Serializes native writes with descriptor close so a write that
+            // already passed the disposed_ check cannot race Finalize().
+            std::mutex                                                              output_mutex_;
             ppp::vector<boost::asio::ip::address>                                   dns_addresses_;
             ppp::vector<std::shared_ptr<boost::asio::posix::stream_descriptor>/**/> tun_ssmt_sds_;
             int                                                                     tun_ssmt_fds_size_  = 0;

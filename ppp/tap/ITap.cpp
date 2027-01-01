@@ -191,6 +191,7 @@ namespace ppp
          */
         bool ITap::IsReady() noexcept
         {
+            std::shared_ptr<boost::asio::posix::stream_descriptor> stream = GetStream();
 #if defined(_WIN32)
             bool b = NULLPTR != _context;
             if (b)
@@ -202,11 +203,11 @@ namespace ppp
                 }
                 else
                 {
-                    b = NULLPTR != _stream;
+                    b = NULLPTR != stream;
                 }
             }
 #else
-            bool b = NULLPTR != _context && NULLPTR != _stream;
+            bool b = NULLPTR != _context && NULLPTR != stream;
 #endif
             if (b)
             {

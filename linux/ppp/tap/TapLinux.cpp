@@ -1961,6 +1961,7 @@ namespace ppp {
             // Latch output closed before the base stream releases the TUN fd.
             // OutputInternal() keys off disposed_/tun_write_failed_, not ITap::_write_failed.
             tun_write_failed_.store(TRUE, std::memory_order_release);
+            std::lock_guard<std::mutex> output_lock(output_mutex_);
             ITap::Finalize();
         }
 
@@ -2967,6 +2968,7 @@ namespace ppp {
                 return false;
             }
 
+            std::lock_guard<std::mutex> output_lock(output_mutex_);
             int disposed = disposed_.load();
             if (disposed != FALSE) {
                 mergeability.CountTunOutputDisposed();
