@@ -1444,12 +1444,14 @@ namespace ppp {
                 }
 
                 std::shared_ptr<ppp::transmissions::proxys::IForwarding> forwarding = switcher_->GetForwarding(); ;
+                // y is optional: RemoteEndpointLoader::Apply passes NULLPTR. Parse through
+                // the pointer overload so a missing coroutine is never bound as YieldContext&.
                 if (NULLPTR != forwarding) {
                     ppp::string abs_url;
-                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, &abs_url, *y, false);
+                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, &abs_url, y, false);
                 }
                 else {
-                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, *y);
+                    server = UriAuxiliary::Parse(client_server_string, hostname, address, path, port, protocol_type, y);
                 }
 
                 if (server.empty()) {

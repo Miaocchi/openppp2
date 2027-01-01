@@ -981,6 +981,68 @@ openppp2_add_cpp_test(dns_controller_test SOURCES
     "${OPENPPP2_ROOT}/ppp/app/client/dns/DnsResponseHandler.cpp"
     "${OPENPPP2_ROOT}/ppp/diagnostics/Telemetry.cpp")
 target_link_libraries(dns_controller_test PRIVATE Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+openppp2_add_cpp_test(client_dns_udp53_dispatch_test SOURCES
+    client_dns_udp53_dispatch_test.cpp
+    "${OPENPPP2_ROOT}/ppp/app/client/dns/DnsController.cpp"
+    "${OPENPPP2_ROOT}/ppp/dns/DnsUdpFlowRegistry.cpp"
+    "${OPENPPP2_ROOT}/ppp/app/client/dns/DnsSessionContext.cpp"
+    "${OPENPPP2_ROOT}/ppp/app/client/dns/DnsResponseHandler.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Telemetry.cpp")
+target_link_libraries(client_dns_udp53_dispatch_test PRIVATE Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+openppp2_add_cpp_test(ipv6_packet_unaligned_test SOURCES ipv6_packet_unaligned_test.cpp)
+target_link_libraries(ipv6_packet_unaligned_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+openppp2_add_cpp_test(policy_v2_packet_gate_test SOURCES policy_v2_packet_gate_test.cpp)
+openppp2_add_cpp_test(uri_auxiliary_null_yield_test SOURCES
+    uri_auxiliary_null_yield_test.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/transport_auth_configuration_test_stubs.cpp"
+    support/windows_composition_stub.cpp
+    support/policy_link_runtime_stub.cpp
+    support/socket_platform_guard_stub.cpp
+    "${OPENPPP2_ROOT}/ppp/configurations/AppConfiguration.cpp"
+    "${OPENPPP2_ROOT}/ppp/configurations/TransportAuthConfiguration.cpp"
+    "${OPENPPP2_ROOT}/ppp/app/ApplicationMode.cpp"
+    "${OPENPPP2_ROOT}/ppp/auxiliary/JsonAuxiliary.cpp"
+    "${OPENPPP2_ROOT}/ppp/auxiliary/StringAuxiliary.cpp"
+    "${OPENPPP2_ROOT}/ppp/auxiliary/UriAuxiliary.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/Ciphertext.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/EVP.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/rc4.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/ssea.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/md5.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/digest.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Error.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/ErrorHandler.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Telemetry.cpp"
+    "${OPENPPP2_ROOT}/ppp/hash/hash_bytes.cpp"
+    "${OPENPPP2_ROOT}/common/aesni/aes.cpp"
+    "${OPENPPP2_ROOT}/ppp/io/File.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/IPEndPoint.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/Ipep.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/http/HttpClient.cpp"
+    "${OPENPPP2_ROOT}/ppp/Random.cpp"
+    "${OPENPPP2_ROOT}/ppp/ssl/SSL.cpp"
+    "${OPENPPP2_ROOT}/ppp/stdafx.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/Thread.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/BufferswapAllocator.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/BufferblockAllocator.cpp"
+    "${OPENPPP2_ROOT}/common/chnroutes2/chnroutes2.cpp"
+    support/chnroutes2_download_link_stubs.cpp
+    "${OPENPPP2_ROOT}/common/json/src/json_reader.cpp"
+    "${OPENPPP2_ROOT}/common/json/src/json_value.cpp"
+    "${OPENPPP2_ROOT}/common/json/src/json_writer.cpp")
+target_link_libraries(uri_auxiliary_null_yield_test PRIVATE boost_filesystem Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+target_compile_definitions(uri_auxiliary_null_yield_test PRIVATE BUDDY_ALLOC_IMPLEMENTATION PPP_STUB_NO_GETTICKCOUNT PPP_STUB_NO_GETCURRENT)
+if(MSVC)
+    target_compile_options(uri_auxiliary_null_yield_test PRIVATE /Gy /Gw)
+    target_link_options(uri_auxiliary_null_yield_test PRIVATE /OPT:REF)
+else()
+    target_compile_options(uri_auxiliary_null_yield_test PRIVATE -ffunction-sections -fdata-sections)
+    if(APPLE)
+        target_link_options(uri_auxiliary_null_yield_test PRIVATE -Wl,-dead_strip)
+    else()
+        target_link_options(uri_auxiliary_null_yield_test PRIVATE -Wl,--gc-sections)
+    endif()
+endif()
 openppp2_add_cpp_test(route_state_test SOURCES
     route_state_test.cpp
     "${OPENPPP2_ROOT}/ppp/app/client/route/RouteState.cpp")

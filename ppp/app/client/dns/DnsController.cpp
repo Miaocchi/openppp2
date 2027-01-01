@@ -228,6 +228,28 @@ void DnsController::HandleResolverResponse(
         ports, messages, source, destination, std::move(response));
 }
 
+bool DnsController::TryTunnelFallback(
+    const std::shared_ptr<const DnsSessionContext>& session,
+    const std::shared_ptr<ppp::net::packet::BufferSegment>& messages,
+    const boost::asio::ip::udp::endpoint& source,
+    const boost::asio::ip::udp::endpoint& destination) noexcept {
+    if (!session) {
+        return false;
+    }
+
+    std::lock_guard<std::recursive_mutex> lifecycle_scope(lifecycle_gate_);
+    if (closed_.load(std::memory_order_acquire) || !session->IsActive()) {
+        return false;
+    }
+
+    DnsResponseHandlerPorts ports;
+    ports.tunnel_send = [session](const auto& source_ep, const auto& destination_ep, const void* packet, int size) noexcept {
+        return session->Send(source_ep, destination_ep, packet, size);
+    };
+    return DnsResponseHandler::HandleWithPorts(
+        ports, messages, source, destination, ppp::vector<Byte>{});
+}
+
 void DnsController::Close() noexcept {
     bool expected = false;
     if (!closed_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {

@@ -1565,6 +1565,9 @@ namespace ppp {
                     ForwardIPv6PacketToDestination(packet, packet_length, y);
                 }
 
+                // A single undeliverable NAT destination must not tear down the
+                // session. PacketInput treats a false OnNat result as a fatal
+                // decode/session error and exits the receive loop.
                 return true;
             }
 

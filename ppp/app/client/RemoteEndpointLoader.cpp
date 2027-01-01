@@ -61,7 +61,10 @@ bool RemoteEndpointLoader::Apply(const boost::asio::ip::address& gw) noexcept {
     ProtocolType protocol_type = ProtocolType::ProtocolType_PPP;
 
     // Obtaining the IP endpoint address of the VPN remote server may involve synchronizing the network, as it may be in domain-name format.
-    static constexpr ppp::coroutines::YieldContext* y = NULLPTR;
+    // Apply is not running inside a coroutine, so the yield pointer stays null.
+    // GetRemoteEndPoint / UriAuxiliary::Parse must accept this nullable pointer
+    // without binding it as YieldContext&.
+    ppp::coroutines::YieldContext* y = NULLPTR;
 
     if (!exchanger->GetRemoteEndPoint(y, hostname, address, path, port, protocol_type, server, remoteEP)) {
         return false;

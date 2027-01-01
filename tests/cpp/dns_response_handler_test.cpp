@@ -142,6 +142,28 @@ BOOST_AUTO_TEST_CASE(empty_response_with_query_still_tunnels) {
     BOOST_TEST(tunnel_bytes == static_cast<int>(std::strlen("tunnel-only")));
 }
 
+BOOST_AUTO_TEST_CASE(rejected_tunnel_fallback_is_not_handled) {
+    bool tunnel_called = false;
+    client_dns::DnsResponseHandlerPorts ports;
+    ports.tunnel_send =
+        [&tunnel_called](const boost::asio::ip::udp::endpoint&,
+            const boost::asio::ip::udp::endpoint&,
+            const void*,
+            int) noexcept {
+            tunnel_called = true;
+            return false;
+        };
+
+    const auto source = MakeEndpoint("10.0.0.2", 5353);
+    const auto dest = MakeEndpoint("10.0.0.1", 53);
+    auto query = MakeQuerySegment("rejected-query");
+    ppp::vector<ppp::Byte> response;
+
+    BOOST_TEST(!client_dns::DnsResponseHandler::HandleWithPorts(
+        ports, query, source, dest, std::move(response)));
+    BOOST_TEST(tunnel_called);
+}
+
 BOOST_AUTO_TEST_CASE(cache_write_runs_before_inject) {
     bool inject_called = false;
     bool tunnel_called = false;

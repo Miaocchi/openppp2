@@ -8,7 +8,7 @@ namespace ppp {
         namespace client {
             namespace dns {
 
-                void DnsResponseHandler::HandleWithPorts(
+                bool DnsResponseHandler::HandleWithPorts(
                     const DnsResponseHandlerPorts& ports,
                     const std::shared_ptr<ppp::net::packet::BufferSegment>& messages,
                     const boost::asio::ip::udp::endpoint& sourceEP,
@@ -35,7 +35,7 @@ namespace ppp {
                                     false);
                                 if (injected) {
                                     ppp::telemetry::Count("dns.redirect.success", 1);
-                                    return;
+                                    return true;
                                 }
 
                                 ppp::telemetry::Log(ppp::telemetry::Level::kDebug, "dns",
@@ -54,18 +54,24 @@ namespace ppp {
                                 destEP.address().to_string().data(),
                                 (int)destEP.port(),
                                 (int)messages->Length);
-                            ports.tunnel_send(sourceEP, destEP,
+                            const bool sent = ports.tunnel_send(sourceEP, destEP,
                                 messages->Buffer.get(), messages->Length);
+                            if (!sent) {
+                                ppp::telemetry::Count("dns.redirect.dropped", 1);
+                            }
+                            return sent;
                         }
-                        else {
-                            ppp::telemetry::Count("dns.redirect.dropped", 1);
-                        }
+
+                        ppp::telemetry::Count("dns.redirect.dropped", 1);
+                        return false;
                     }
                     catch (const std::exception&) {
                         ppp::telemetry::Count("dns.redirect.exception", 1);
+                        return false;
                     }
                     catch (...) {
                         ppp::telemetry::Count("dns.redirect.exception", 1);
+                        return false;
                     }
                 }
 

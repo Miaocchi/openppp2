@@ -56,26 +56,30 @@ namespace ppp {
                 return false;
             }
 
-            PacketHeader* header = reinterpret_cast<PacketHeader*>(packet);
-            if ((header->VersionTrafficClass >> 4) != IPv6_VERSION) {
+            // TAP and other packet buffers are not guaranteed to be 2-byte aligned
+            // (for example an odd offset into ITap::_packet). Copy fields into
+            // aligned locals instead of casting the raw buffer to PacketHeader*.
+            if ((packet[0] >> 4) != IPv6_VERSION) {
                 return false;
             }
 
-            int body_length = ntohs(header->PayloadLength);
+            ppp::UInt16 payload_length_n = 0;
+            memcpy(&payload_length_n, packet + 4, sizeof(payload_length_n));
+            int body_length = ntohs(payload_length_n);
             if (body_length < 0 || packet_length < IPv6_HEADER_MIN_SIZE + body_length) {
                 return false;
             }
 
             boost::asio::ip::address_v6::bytes_type source_bytes;
             boost::asio::ip::address_v6::bytes_type destination_bytes;
-            memcpy(source_bytes.data(), header->Source, source_bytes.size());
-            memcpy(destination_bytes.data(), header->Destination, destination_bytes.size());
+            memcpy(source_bytes.data(), packet + 8, source_bytes.size());
+            memcpy(destination_bytes.data(), packet + 24, destination_bytes.size());
 
             source = boost::asio::ip::address_v6(source_bytes);
             destination = boost::asio::ip::address_v6(destination_bytes);
 
             if (NULLPTR != next_header) {
-                *next_header = header->NextHeader;
+                *next_header = packet[6];
             }
             if (NULLPTR != payload_length) {
                 *payload_length = body_length;

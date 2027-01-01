@@ -5,6 +5,7 @@
 #include <ppp/app/client/AssignedAddressManager.h>
 #include <ppp/app/client/QuicRejectRateLimiter.h>
 #include <ppp/app/client/dns/DnsController.h>
+#include <ppp/app/client/ClientDnsUdp53Dispatch.h>
 #include <ppp/configurations/AppConfiguration.h>
 #include <ppp/collections/Dictionary.h>
 #include <ppp/diagnostics/Error.h>
@@ -291,18 +292,32 @@ ANDROID_DNS_REDIRECT_TRACE(
                     resolver_udp_flow = NULLPTR != owner_->dns_controller_ &&
                         owner_->dns_controller_->ConsumeUdpFlow(sourceEP.port(), destEP);
                     if (!resolver_udp_flow) {
-                        if (NULLPTR != owner_->dns_controller_ &&
-                            owner_->dns_controller_->HandleQuery(owner_->dns_session_, packet, frame, messages)) {
+                        const std::shared_ptr<dns::DnsController> controller = owner_->dns_controller_;
+                        const std::shared_ptr<const dns::DnsSessionContext> session = owner_->dns_session_;
+                        const bool handle_query_succeeded = NULLPTR != controller &&
+                            controller->HandleQuery(session, packet, frame, messages);
+                        if (handle_query_succeeded) {
 #if defined(_ANDROID)
     ANDROID_DNS_REDIRECT_TRACE( "dns_redirect udp53 handled");
 #endif
                             return true;
                         }
-                        if (NULLPTR != owner_->dns_controller_) {
-                            owner_->dns_controller_->HandleResolverResponse(
-                                owner_->dns_session_, messages, sourceEP, destEP, ppp::vector<Byte>{});
+
+                        // HandleQuery failed. Consume the query only when the DNS session
+                        // actually accepts the tunnel fallback. Parsed-frame callers ignore
+                        // this return value, so record an unsent query here.
+                        const bool tunnel_fallback_sent = NULLPTR != controller &&
+                            controller->TryTunnelFallback(session, messages, sourceEP, destEP);
+                        if (DnsUdp53ShouldConsume(handle_query_succeeded, tunnel_fallback_sent)) {
+                            return true;
                         }
-                        return true;
+                        ppp::telemetry::Count("dns.redirect.fallback_unsent", 1);
+                        ppp::telemetry::Log(Level::kInfo, "switcher",
+                            "UDP/53 fallback unsent src_port=%u dst=%s:%u",
+                            (unsigned)sourceEP.port(),
+                            destEP.address().to_string().c_str(),
+                            (unsigned)destEP.port());
+                        return false;
                     }
                 }
 
