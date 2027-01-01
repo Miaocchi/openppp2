@@ -72,6 +72,29 @@ reports plans built and median CPU time per candidate pass. It does not launch
 a tunnel, open sockets or measure application throughput/latency. The numbers
 are diagnostics for the planner, not rollout thresholds.
 
+## Offline scheduler and Linux TCP read controls
+
+From the repository root, with a C++17 compiler:
+
+```bash
+g++ -O3 -std=c++17 -DNDEBUG -I. benchmarks/vmux/path_scheduler_benchmark.cpp -o /tmp/ppp-path-scheduler
+/tmp/ppp-path-scheduler
+python3 -B tools/bench/tcp_read_granularity.py --mib 32 --repeats 3
+```
+
+The first command measures adaptive picks plus per-carrier probe observations
+with 1, 2, 8 and 32 carriers. It mixes 512 B and 16 KiB frames, asymmetric
+rates and RTTs, and intermittent loss of send credit. Churn replaces one
+carrier generation every 256 picks. Alternate the order of old/new binaries
+and compare median ns per pick only after matching the result checksums.
+This excludes socket I/O, queue management and candidate construction.
+
+The Python control uses only IPv4 loopback. It rotates 4/16/64 KiB reads
+against 1 MiB writes and reports JSON with byte counts, goodput, sampled
+socket receive limits and voluntary context switches. The limits are not RSS;
+switches are not wakeup counts. It does not change system settings or use
+the tunnel. Compare like environments, not different kernels or machines.
+
 ## Real runs
 
 Use `--execute`, an iperf3 server, an executable `--prepare-hook`, an endpoint

@@ -705,10 +705,10 @@ struct vmux_net_test_access {
         return DrrPeekNextCid(mux);
     }
 
-    static std::uint32_t PopTxCid(vmux_net& mux) {
+    static std::uint32_t PopTxCid(vmux_net& mux, bool interactive_only = false) {
         return RunOnStrand(mux, [&]() {
             vmux_net::tx_packet pkt;
-            if (!mux.drr_pop_next(pkt)) {
+            if (!mux.drr_pop_next(pkt, interactive_only)) {
                 return std::uint32_t{0};
             }
             return vmux_net::peek_connection_id(pkt.buffer, pkt.length);
@@ -1823,6 +1823,70 @@ void TestLinkByteCreditHighWater() {
     vmux::vmux_net_test_access::SetQueuedBytes(link, static_cast<std::size_t>(PPP_MUX_LINK_BYTE_HIGH_WATER) - 16);
     Require(vmux::vmux_net_test_access::LinkHasByteCredit(*mux, link, 16), "exactly fits");
     Require(!vmux::vmux_net_test_access::LinkHasByteCredit(*mux, link, 17), "over denies");
+}
+
+void TestDrrInteractiveProbePreservesTurns() {
+    using Access = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    Access::ConfigureFlowV2(*mux, 65536, 1000);
+    Access::EnableFlowReliability(*mux, true);
+    Access::SetRetryBudget(*mux, 8, 100);
+    Require(Access::TrackSentFlow(*mux, 3, 1, 41, 1000, 1), "retain a missing DSN");
+    Require(Access::TrackSentFlow(*mux, 3, 5, 41, 1000, 1), "retain a later DSN");
+    Access::InjectAck(*mux, 3, 5, 5, 1200);
+    Require(Access::PendingRtx(*mux) == 1, "repair waits for a carrier");
+
+    Access::EmplaceDataFrame(*mux, 1, 8192);
+    Access::EmplaceDataFrame(*mux, 2, 32);
+    Access::SetFlowIntent(*mux, 2, ppp::app::mux::TcpIntent::Bandwidth);
+    Access::EmplaceDataFrameSeq(*mux, 3, 6, 32);
+    for (int i = 0; i < 3; ++i) {
+        Require(Access::PopTxCid(*mux, true) == 0, "no bypass for bulk or a flow under repair");
+    }
+    Require(Access::TxDataFrames(*mux) == 3 && Access::TxActiveRingSize(*mux) == 3,
+        "empty probes preserve all queued frames and turns");
+
+    // After the visit cap the sole eligible flow must get another round
+    // without a new enqueue, write completion or ACK.
+    for (int i = 0; i <= PPP_MUX_TX_FLOW_MAX_VISIT_FRAMES; ++i) {
+        Access::EmplaceDataFrameSeq(*mux, 4, i + 1, 32);
+    }
+    for (int i = 0; i <= PPP_MUX_TX_FLOW_MAX_VISIT_FRAMES; ++i) {
+        Require(Access::PopTxCid(*mux, true) == 4, "eligible flow survives visit rollover");
+    }
+    for (std::uint32_t cid = 1; cid <= 3; ++cid) {
+        Require(Access::PopTxCid(*mux) == cid, "filtered probes preserve ordinary DRR order");
+    }
+}
+
+void TestDrrParkAndResumeMultipleTurns() {
+    using Access = vmux::vmux_net_test_access;
+    auto mux = MakeMux();
+    Access::EnableCompatReliability(*mux, false);
+    auto link = Access::MakeDeadLink(true);
+    link->id_ = 1;
+    Access::AttachLink(*mux, link);
+    Access::SetRtxWindow(*mux, 10);
+    Require(Access::TrackSentCompat(*mux, 1, 1, 1000), "fill the session window");
+
+    // Park turns from the front, the back (next frame exceeds the
+    // remaining quantum), and an emptied queue restored by requeue.
+    Access::EmplaceDataFrameSeq(*mux, 1, 2, 1);
+    Access::EmplaceDataFrameSeq(*mux, 1, 3, 1);
+    Access::EmplaceDataFrameSeq(*mux, 2, 4, 1);
+    Access::EmplaceDataFrameSeq(*mux, 2, 6, PPP_MUX_TX_FLOW_QUANTUM_BYTES);
+    Access::EmplaceDataFrameSeq(*mux, 3, 5, 1);
+    Require(Access::ProcessTxAll(*mux), "full window parks all turns");
+    Require(Access::TxActiveRingSize(*mux) == 0 && Access::TxDataFrames(*mux) == 5,
+        "parking retains all frames off the active ring");
+    Access::InjectCompatAck(*mux, 1, 1, 1100);
+    Require(Access::TxActiveRingSize(*mux) == 3 && Access::TxDataFrames(*mux) == 5,
+        "one ACK resumes each flow once; the carrier refuses the first write");
+    for (std::uint32_t cid : {1u, 1u, 2u, 3u, 2u}) {
+        Require(Access::PopTxCid(*mux) == cid, "parked turns retain FIFO and deficit rotation");
+    }
+    Require(Access::TxActiveRingSize(*mux) == 0 && Access::TxDataFrames(*mux) == 0,
+        "no duplicated turns after the final frame");
 }
 
 void TestTxFlowDrrPrefersOtherCidAfterQuantum() {
@@ -3225,6 +3289,18 @@ void TestPathRuntimeStatsAggregateCarriersByStablePathId() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--drr-backpressure") == 0) {
+            TestDrrInteractiveProbePreservesTurns();
+            TestDrrParkAndResumeMultipleTurns();
+            TestTxFlowDrrPrefersOtherCidAfterQuantum();
+            TestTxFlowDrrDrainsBytesWithinQuantumBeforeRotating();
+            TestTxFlowDrrSendsFrameLargerThanQuantumImmediately();
+            TestRtxWindowHoldsFrameUntilAck();
+            TestRtxFlowWindowParksOnlyThatFlow();
+            std::cout << "vmux_drr_backpressure_test: ok" << std::endl;
+            return 0;
+        }
+
         if (argc == 2 && std::strcmp(argv[1], "--aged-gap-retry") == 0) {
             TestAgedGapQueuesAndRepairsExactlyOnce();
             std::cout << "vmux_aged_gap_retry_test: ok" << std::endl;
@@ -3280,6 +3356,8 @@ int main(int argc, char** argv) {
         TestStaleCapacityKeepsMeasuredBdpAboveStartupWindow();
         TestFreshCapacityDoesNotBypassAdaptiveFlightCredit();
         TestVmuxCompressedAckUsesSendInterval();
+        TestDrrInteractiveProbePreservesTurns();
+        TestDrrParkAndResumeMultipleTurns();
         TestTxFlowDrrPrefersOtherCidAfterQuantum();
         TestTxFlowDrrDrainsBytesWithinQuantumBeforeRotating();
         TestTxFlowDrrSendsFrameLargerThanQuantumImmediately();

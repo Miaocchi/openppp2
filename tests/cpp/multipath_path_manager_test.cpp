@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <atomic>
+#include <future>
 #include <string>
 #include <thread>
 #include <utility>
@@ -123,6 +124,26 @@ BOOST_AUTO_TEST_CASE(adaptive_trials_rotate_after_rejection_and_count_inflight_c
         BOOST_REQUIRE(manager.MarkJoined(last));
     }
     BOOST_TEST(!manager.BeginAttempt(4, last, true));
+}
+
+BOOST_AUTO_TEST_CASE(adaptive_trials_distinguish_slot_zero_demand_from_no_preference) {
+    for (bool prefer_unused : {false, true}) {
+        mp::PathManager manager;
+        BOOST_REQUIRE(manager.Start(MakeConfig(2, 1, 2, 1)));
+        mp::PathManager::Attempt trial;
+        BOOST_REQUIRE(manager.BeginAttempt(0, trial, true));
+        BOOST_REQUIRE_EQUAL(trial.slot, 0u);
+        BOOST_REQUIRE(manager.MarkJoined(trial));
+        BOOST_REQUIRE(manager.CarrierRetired(trial));
+
+        // Both paths are idle and the trial cursor now points at path 1.
+        BOOST_REQUIRE(manager.BeginAttempt(1, trial, true, prefer_unused, std::uint16_t{0}));
+        BOOST_TEST(trial.slot == 0u);
+        BOOST_REQUIRE(manager.MarkJoined(trial));
+        BOOST_REQUIRE(manager.CarrierRetired(trial));
+        BOOST_REQUIRE(manager.BeginAttempt(2, trial, true, prefer_unused, std::nullopt));
+        BOOST_TEST(trial.slot == 1u);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(adaptive_trials_skip_backoff_and_other_dials_follow_configuration_order) {
@@ -382,6 +403,44 @@ BOOST_AUTO_TEST_CASE(planned_retirement_releases_slot_without_failure_backoff) {
     BOOST_REQUIRE(manager.MarkJoined(next));
     BOOST_TEST(!manager.CarrierRetired(first));
     BOOST_TEST(manager.JoinedCarriers() == 1u);
+}
+
+BOOST_AUTO_TEST_CASE(carrier_lease_release_observes_committed_state_without_manager_lock) {
+    enum class Exit { Lost, Retired, Stop, Restart };
+    for (Exit exit : {Exit::Lost, Exit::Retired, Exit::Stop, Exit::Restart}) {
+        mp::PathManager manager;
+        const auto config = MakeConfig(1, 1, 1, 1);
+        BOOST_REQUIRE(manager.Start(config));
+        mp::PathManager::Attempt attempt;
+        BOOST_REQUIRE(manager.BeginAttempt(0, attempt));
+
+        std::future<bool> observed;
+        bool unlocked = false;
+        // A separate reader lets a lock regression fail with a bounded wait
+        // instead of hanging the test on a same-thread reentrant call.
+        auto lease = std::shared_ptr<void>(&manager, [&](void*) {
+            observed = std::async(std::launch::async, [&] {
+                mp::PathManager::SlotSnapshot slot;
+                using State = mp::PathManager::State;
+                const auto expected = exit == Exit::Lost ? State::Backoff :
+                    exit == Exit::Stop ? State::Stopped : State::Waiting;
+                return manager.JoinedCarriers() == 0 && manager.GetSlot(0, slot) && slot.state == expected;
+            });
+            unlocked = observed.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        });
+        BOOST_REQUIRE(manager.MarkJoined(attempt, lease));
+        lease.reset();
+        BOOST_REQUIRE(!observed.valid());
+        switch (exit) {
+        case Exit::Lost: BOOST_REQUIRE(manager.CarrierLost(attempt, 1)); break;
+        case Exit::Retired: BOOST_REQUIRE(manager.CarrierRetired(attempt)); break;
+        case Exit::Stop: manager.Stop(); break;
+        case Exit::Restart: BOOST_REQUIRE(manager.Start(config)); break;
+        }
+        BOOST_REQUIRE(observed.valid());
+        BOOST_TEST(observed.get());
+        BOOST_TEST(unlocked);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(concurrent_snapshots_and_late_attempts_survive_stop_restart) {

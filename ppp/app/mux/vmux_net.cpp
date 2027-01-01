@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -2165,16 +2166,21 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         const uint32_t cid = peek_connection_id(packet.buffer, packet.length);
         drr_requeue_front(std::move(packet));
 
-        // drr_pop_next / drr_requeue_front may have put the cid back on the ring;
-        // a parked flow is not scheduled again until an ACK resumes it. It stays
-        // "active" so enqueue_flow_tx keeps queueing behind it without re-adding.
-        active_tx_flows_.remove(cid);
+        // The pop kept this turn at the front or rotated it to the back;
+        // requeue restored a drained turn at the front. Move that node rather
+        // than scanning the entire ring for every flow on a full window.
+        auto& ring = active_tx_flows_;
         flow_tx_context& fx = tx_flows_[cid];
-        fx.active = true;
-        if (!fx.rtx_parked) {
-            fx.rtx_parked = true;
-            tx_rtx_parked_flows_.emplace_back(cid);
+        if (!fx.rtx_parked && !ring.empty() && (ring.front() == cid || ring.back() == cid)) {
+            auto node = ring.front() == cid ? ring.begin() : std::prev(ring.end());
+            tx_rtx_parked_flows_.splice(tx_rtx_parked_flows_.end(), ring, node);
         }
+        else {
+            // Defensive fallback for a stale or already parked turn.
+            ring.remove(cid);
+            if (!fx.rtx_parked) tx_rtx_parked_flows_.emplace_back(cid);
+        }
+        fx.rtx_parked = true; // stays active so new frames queue behind the held head
     }
 
     bool vmux_net::drr_unpark_all() noexcept {
@@ -2182,10 +2188,12 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             return false;
         }
 
-        for (uint32_t cid : tx_rtx_parked_flows_) {
-            auto it = tx_flows_.find(cid);
+        auto& parked = tx_rtx_parked_flows_;
+        for (auto node = parked.begin(); node != parked.end();) {
+            auto it = tx_flows_.find(*node);
             if (it == tx_flows_.end() || !it->second.rtx_parked) {
-                continue; // Flow failed / re-created since it was parked.
+                node = parked.erase(node); // Flow failed / re-created since it was parked.
+                continue;
             }
 
             flow_tx_context& fx = it->second;
@@ -2194,12 +2202,13 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 fx.active = false;
                 fx.deficit = 0;
                 fx.quantum_due = true;
+                node = parked.erase(node);
             }
             else {
-                active_tx_flows_.emplace_back(cid);
+                ++node;
             }
         }
-        tx_rtx_parked_flows_.clear();
+        active_tx_flows_.splice(active_tx_flows_.end(), parked);
         return true;
     }
 
@@ -2224,13 +2233,15 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         // quantum per event. Bounded: after ceil(max_frame / quantum) + 1 rounds
         // every flow's head frame fits its deficit.
         const size_t max_rounds = ((size_t)UINT16_MAX + q - 1) / q + 1;
-        const size_t budget = n * max_rounds;
-        for (size_t scanned = 0; scanned < budget && !active_tx_flows_.empty(); ++scanned) {
-            uint32_t cid = active_tx_flows_.front();
-            active_tx_flows_.pop_front();
-
+        // A filtered probe cannot make a bulk or repair-blocked head eligible
+        // by revisiting it. Only allow extra rounds once a candidate exists.
+        size_t budget = interactive_only ? n : n * max_rounds;
+        auto& ring = active_tx_flows_;
+        for (size_t scanned = 0; scanned < budget && !ring.empty(); ++scanned) {
+            const uint32_t cid = ring.front();
             auto it = tx_flows_.find(cid);
             if (it == tx_flows_.end() || it->second.queue.empty()) {
+                ring.pop_front();
                 if (it != tx_flows_.end()) {
                     it->second.active = false;
                     it->second.deficit = 0;
@@ -2254,9 +2265,10 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                         return ppp::app::mux::MuxRetransmitBuffer::KeyCid(key) == cid;
                     });
                 if (!interactive || repair_in_this_flow) {
-                    active_tx_flows_.emplace_back(cid);
+                    ring.splice(ring.end(), ring, ring.begin());
                     continue;
                 }
+                budget = n * max_rounds;
             }
             if (fx.quantum_due) {
                 fx.deficit += static_cast<int64_t>(q);
@@ -2269,7 +2281,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             if (fx.visit_count >= (uint32_t)PPP_MUX_TX_FLOW_MAX_VISIT_FRAMES) {
                 fx.visit_count = 0;
                 fx.quantum_due = true;
-                active_tx_flows_.emplace_back(cid);
+                ring.splice(ring.end(), ring, ring.begin());
                 continue;
             }
 
@@ -2280,7 +2292,7 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 // Preserve unused credit and add another quantum next round.
                 fx.visit_count = 0;
                 fx.quantum_due = true;
-                active_tx_flows_.emplace_back(cid);
+                ring.splice(ring.end(), ring, ring.begin());
                 continue;
             }
 
@@ -2309,21 +2321,19 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
             }
 
             if (fx.queue.empty()) {
+                ring.pop_front();
                 fx.active = false;
                 fx.deficit = 0;
                 fx.quantum_due = true;
                 fx.visit_count = 0;
                 // Leave empty context; cleaned on next miss or finalize.
             }
-            else if (fx.queue.front().length <= 0 ||
-                fx.deficit >= static_cast<int64_t>(fx.queue.front().length)) {
-                // Continue this flow's turn until its byte deficit is exhausted.
-                active_tx_flows_.emplace_front(cid);
-            }
-            else {
+            else if (fx.queue.front().length > 0 &&
+                fx.deficit < static_cast<int64_t>(fx.queue.front().length)) {
+                // Otherwise leave the node at the front for the rest of its turn.
                 fx.quantum_due = true;
                 fx.visit_count = 0;
-                active_tx_flows_.emplace_back(cid);
+                ring.splice(ring.end(), ring, ring.begin());
             }
             return true;
         }
