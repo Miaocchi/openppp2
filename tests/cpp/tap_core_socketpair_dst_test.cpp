@@ -260,6 +260,35 @@ int main() {
     }
 
     {
+        // A reply can fail while OnInput is running on the TAP strand. A
+        // fatal write must not re-enter Finalize under the output lock.
+        int reply_pair[2] = {-1, -1};
+        Check(socketpair(AF_UNIX, SOCK_STREAM, 0, reply_pair) == 0, "reply socketpair created");
+        auto reply_context = std::make_shared<boost::asio::io_context>();
+        void* tun = reinterpret_cast<void*>(static_cast<std::intptr_t>(reply_pair[0]));
+        auto reply_tap = ppp::tap::TapLinux::From(
+            reply_context, "reply-tap", tun, htonl(0x0a000002), htonl(0x0a000001), htonl(0xffffff00), false, false);
+        Check(reply_tap != nullptr, "reply TAP created");
+        if (reply_tap) {
+            bool rejected = false;
+            reply_tap->SetPacketInput([&rejected](ppp::tap::ITap* sender, ppp::tap::ITap::PacketInputEventArgs&) noexcept {
+                rejected = !sender->Output("r", 1);
+                return true;
+            });
+            Check(reply_tap->Open(), "reply TAP opens");
+            Check(shutdown(reply_pair[1], SHUT_RD) == 0, "peer refuses replies");
+            Check(write(reply_pair[1], "q", 1) == 1, "peer sent request");
+            Pump(*reply_context, 50);
+            Check(rejected, "fatal write on input strand rejects reply");
+            Check(!reply_tap->IsReady(), "fatal reply closes TAP");
+            CloseTap(reply_tap, *reply_context);
+        } else {
+            close(reply_pair[0]);
+        }
+        close(reply_pair[1]);
+    }
+
+    {
         int race_pair[2] = {-1, -1};
         Check(socketpair(AF_UNIX, SOCK_STREAM, 0, race_pair) == 0, "concurrent From() socketpair created");
         auto race_context = std::make_shared<boost::asio::io_context>();

@@ -1910,14 +1910,12 @@ namespace ppp {
         namespace { void RecordTunFinalizeDiagnostic() noexcept; }
 
         void TapLinux::Dispose() noexcept {
-            std::shared_ptr<ITap> self = shared_from_this();
-            std::shared_ptr<boost::asio::io_context> context = GetContext();
-            // Schedule Finalize  asynchronously to avoid inline execution on the io_context thread.
-            boost::asio::post(*context,
-                [self, this, context]() noexcept {
-                    Finalize();
-                });
-            ITap::Dispose();
+            // A failed reply can call Dispose on the TAP strand while holding
+            // output_mutex_. Defer the base dispatch so the virtual Finalize
+            // runs once on that strand, never inline under the write lock.
+            boost::asio::post(*GetContext(), [self = shared_from_this()]() noexcept {
+                self->ITap::Dispose();
+            });
         }
 
         void TapLinux::Finalize() noexcept {
@@ -1951,6 +1949,10 @@ namespace ppp {
                 tun_ssmt_fds_size_ = 0;
             }
 
+            // OutputInternal may be writing either the primary or an SSMT fd.
+            // Wait for that write before closing any of the descriptors.
+            tun_write_failed_.store(TRUE, std::memory_order_release);
+            std::lock_guard<std::mutex> output_lock(output_mutex_);
             for (std::shared_ptr<boost::asio::posix::stream_descriptor>& sd : tun_ssmt_sds) {
                 ppp::telemetry::Log(Level::kDebug, "tap", "ssmt fd remove");
                 ppp::telemetry::Count("tap.ssmt.fd.remove", 1);
@@ -1958,10 +1960,6 @@ namespace ppp {
                 ppp::telemetry::Gauge("tap.active_fds", (int64_t)tun_ssmt_fds_size_);
             }
 
-            // Latch output closed before the base stream releases the TUN fd.
-            // OutputInternal() keys off disposed_/tun_write_failed_, not ITap::_write_failed.
-            tun_write_failed_.store(TRUE, std::memory_order_release);
-            std::lock_guard<std::mutex> output_lock(output_mutex_);
             ITap::Finalize();
         }
 
