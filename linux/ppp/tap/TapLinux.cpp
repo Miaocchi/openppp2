@@ -1957,6 +1957,11 @@ namespace ppp {
                 Socket::Closestream(sd);
                 ppp::telemetry::Gauge("tap.active_fds", (int64_t)tun_ssmt_fds_size_);
             }
+
+            // Latch output closed before the base stream releases the TUN fd.
+            // OutputInternal() keys off disposed_/tun_write_failed_, not ITap::_write_failed.
+            tun_write_failed_.store(TRUE, std::memory_order_release);
+            ITap::Finalize();
         }
 
         namespace {
@@ -2402,6 +2407,7 @@ namespace ppp {
                     }
                     const bool eof = (!ec && sz == 0) || ec == boost::asio::error::eof;
                     if (eof) {
+                        Finalize();
                         return;
                     }
                     if (ec) {
@@ -2410,6 +2416,7 @@ namespace ppp {
                             ec == boost::asio::error::try_again ||
                             ec == boost::asio::error::interrupted;
                         if (!transient) {
+                            Finalize();
                             return;
                         }
                     }
@@ -2969,8 +2976,16 @@ namespace ppp {
                 mergeability.CountTunOutputWriteFailed();
                 return false;
             }
+            if (!IsReady()) {
+                mergeability.CountTunOutputDisposed();
+                return false;
+            }
             // https://man7.org/linux/man-pages/man2/write.2.html
             int tun = static_cast<int>(reinterpret_cast<std::intptr_t>(GetHandle()));
+            if (tun < 0) {
+                mergeability.CountTunOutputDisposed();
+                return false;
+            }
             if (Ssmt()) {
                 int fd = ssmt_tls_.tun_fd_;
                 if (fd != -1) {

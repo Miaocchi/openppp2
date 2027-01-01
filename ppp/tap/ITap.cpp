@@ -182,7 +182,7 @@ namespace ppp
          */
         ITap::~ITap() noexcept
         {
-            Finalize();
+            ITap::Finalize();
         }
 
         /**

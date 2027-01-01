@@ -19,6 +19,9 @@
 #include <linux/ppp/tap/TapLinux.h>
 #endif
 
+std::atomic<int> g_watched_fd{-1};
+std::atomic<int> g_watched_writes{0};
+
 namespace {
 
 int failures = 0;
@@ -89,6 +92,15 @@ void CloseTap(const std::shared_ptr<ppp::tap::ITap>& tap, boost::asio::io_contex
 }
 
 }  // namespace
+
+extern "C" ssize_t __real_write(int fd, const void* buf, size_t count);
+
+extern "C" ssize_t __wrap_write(int fd, const void* buf, size_t count) {
+    if (fd == g_watched_fd.load(std::memory_order_relaxed)) {
+        g_watched_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __real_write(fd, buf, count);
+}
 
 int main() {
     auto context = std::make_shared<boost::asio::io_context>();
@@ -213,6 +225,21 @@ int main() {
             from_context, "from-tap", tun, htonl(0x0a000002), htonl(0x0a000001), htonl(0xffffff00), false, false);
         Check(from_tap != nullptr && from_tap->IsReady(), "TapLinux::From succeeds on desktop Linux socketpair fd");
         if (from_tap) {
+            Check(from_tap->Open(), "TapLinux::From opens the socketpair TUN fd");
+            Pump(*from_context, 20);
+            close(from_pair[1]);
+            from_pair[1] = -1;
+            Pump(*from_context, 50);
+            Check(!from_tap->IsReady(), "TapLinux EOF closes the From() TAP");
+            Check(!from_tap->IsOpen(), "TapLinux EOF leaves the From() TAP closed");
+            g_watched_writes.store(0, std::memory_order_relaxed);
+            g_watched_fd.store(from_pair[0], std::memory_order_relaxed);
+            const char after_eof[] = "after-eof";
+            Check(!from_tap->Output(after_eof, static_cast<int>(sizeof(after_eof))),
+                "TapLinux Output fails after EOF");
+            Check(g_watched_writes.load(std::memory_order_relaxed) == 0,
+                "TapLinux Output issues zero native writes after EOF");
+            g_watched_fd.store(-1, std::memory_order_relaxed);
             CloseTap(from_tap, *from_context);
             from_tap.reset();
             Pump(*from_context, 10);
@@ -220,7 +247,9 @@ int main() {
         else {
             close(from_pair[0]);
         }
-        close(from_pair[1]);
+        if (from_pair[1] >= 0) {
+            close(from_pair[1]);
+        }
 
         auto failed = ppp::tap::TapLinux::From(
             from_context, "from-tap", reinterpret_cast<void*>(static_cast<std::intptr_t>(-1)),

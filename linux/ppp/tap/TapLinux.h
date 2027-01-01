@@ -157,7 +157,7 @@ namespace ppp
 
         private:    
             static int                                                              OpenDriver(const char* ifrName) noexcept;
-            void                                                                    Finalize() noexcept;
+            void                                                                    Finalize() noexcept override;
             bool                                                                    Ssmt(const std::shared_ptr<boost::asio::io_context>& context, int fd, const std::shared_ptr<Byte>& buffer, const std::shared_ptr<boost::asio::posix::stream_descriptor>& sd) noexcept;
             ssize_t                                                                 WriteTunFrame(int fd, const uint8_t* frame, size_t frame_size) noexcept;
             ssize_t                                                                 WriteGsoFrameLocked(const uint8_t* frame, size_t frame_size) noexcept;

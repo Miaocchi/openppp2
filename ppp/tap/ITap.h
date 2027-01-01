@@ -216,12 +216,14 @@ namespace ppp
              * @return true if async read registration succeeds.
              */
             virtual bool                                                    AsynchronousReadPacketLoops() noexcept;
-
-        private:
             /**
              * @brief Closes stream and clears packet callback.
+             * @note Virtual so platform backends can mark their own output
+             *       state closed before the native descriptor is released.
              */
-            void                                                            Finalize() noexcept;
+            virtual void                                                    Finalize() noexcept;
+
+        private:
             /**
              * @brief Drains the outbound write queue one async_write at a time.
              * @note  Always runs on _strand; re-entered from each write completion.
