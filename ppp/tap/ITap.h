@@ -11,6 +11,8 @@
 #include <ppp/threading/BufferswapAllocator.h>
 #include <ppp/tap/TxGsoMetadata.h>
 
+#include <atomic>
+
 namespace ppp
 {
     namespace tap
@@ -258,6 +260,8 @@ namespace ppp
             std::deque<std::pair<std::shared_ptr<Byte>, int>>               _write_queue;
             /** @brief True while an async_write is outstanding on _stream. */
             bool                                                            _write_in_progress = false;
+            /** @brief True after a fatal TAP write; later Output() calls fail closed. */
+            std::atomic<bool>                                               _write_failed{false};
             /** @brief Reusable buffer for ordinary MTU-sized packet reads.
              * Linux VNET/GSO reads are owned by TapLinux with its negotiated
              * per-instance virtio-header capacity.

@@ -1237,6 +1237,42 @@ openppp2_add_cpp_test(shared_buffer_receive_test SOURCES
 target_link_libraries(shared_buffer_receive_test PRIVATE Threads::Threads)
 openppp2_add_cpp_test(tun_write_error_test SOURCES
     tun_write_error_test.cpp)
+openppp2_add_cpp_test(ip_hdr_parse_regression_test SOURCES
+    ip_hdr_parse_regression_test.cpp
+    support/socket_default_ttl_stub.cpp
+    "${OPENPPP2_ROOT}/ppp/net/native/checksum.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Error.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/ErrorHandler.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Telemetry.cpp")
+target_link_libraries(ip_hdr_parse_regression_test PRIVATE Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+openppp2_add_cpp_test(tap_core_socketpair_dst_test SOURCES
+    tap_core_socketpair_dst_test.cpp
+    support/tap_core_test_stubs.cpp
+    support/ppp_test_stubs.cpp
+    "${OPENPPP2_ROOT}/ppp/hash/hash_bytes.cpp"
+    "${OPENPPP2_ROOT}/ppp/tap/ITap.cpp"
+    "${OPENPPP2_ROOT}/ppp/ethernet/VEthernet.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/native/checksum.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Error.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/ErrorHandler.cpp")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(tap_core_socketpair_dst_test PRIVATE
+        "${OPENPPP2_ROOT}/linux/ppp/tap/TapLinux.cpp"
+        "${OPENPPP2_ROOT}/common/unix/UnixAfx.cpp")
+endif()
+target_include_directories(tap_core_socketpair_dst_test PRIVATE
+    "${OPENPPP2_ROOT}/common/lwip/include"
+    "${OPENPPP2_ROOT}/common/lwip/my"
+    "${OPENPPP2_ROOT}/common/libtcpip")
+if(NOT MSVC)
+    target_compile_options(tap_core_socketpair_dst_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(tap_core_socketpair_dst_test PRIVATE -Wl,--gc-sections)
+endif()
+target_link_libraries(tap_core_socketpair_dst_test PRIVATE Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+if(ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    # BufferswapAllocator is stubbed, so its typeinfo is not linked.
+    target_compile_options(tap_core_socketpair_dst_test PRIVATE -fno-sanitize=vptr)
+endif()
 openppp2_add_cpp_test(snapshot_map_test SOURCES
     snapshot_map_test.cpp)
 target_link_libraries(snapshot_map_test PRIVATE Threads::Threads)

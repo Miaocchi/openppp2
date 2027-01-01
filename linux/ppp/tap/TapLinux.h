@@ -146,9 +146,7 @@ namespace ppp
             static bool                                                             DeleteAllRoutes(const ppp::function<ppp::string(ppp::net::native::RouteEntry&)>& interface_name, std::shared_ptr<ppp::net::native::RouteInformationTable> rib) noexcept;
             static std::shared_ptr<ppp::net::native::RouteInformationTable>         FindAllDefaultGatewayRoutes(const ppp::unordered_set<uint32_t>& bypass_gws) noexcept;
             static bool                                                             TryFindAllDefaultGatewayRoutes(const ppp::unordered_set<uint32_t>& bypass_gws, std::shared_ptr<ppp::net::native::RouteInformationTable>& routes) noexcept;
-#if defined(_ANDROID)   
             static std::shared_ptr<ITap>                                            From(const std::shared_ptr<boost::asio::io_context>& context, const ppp::string& id, void* tun, uint32_t address, uint32_t gw, uint32_t mask, bool promisc, bool hosted_network) noexcept;
-#endif  
 
         private:    
             static void                                                             InitialSockAddrIn(struct sockaddr* sa, in_addr_t addr) noexcept;
