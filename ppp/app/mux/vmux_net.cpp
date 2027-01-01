@@ -5563,7 +5563,15 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                         return first_route != link->path_id_;
                     });
                 const auto blocked = default_bypass ? nexting_packet.buffer : nullptr;
-                drr_requeue_front(std::move(nexting_packet));
+                auto& requeued = drr_requeue_front(std::move(nexting_packet));
+                // A failed failover pick spent no credit. If the next frame
+                // rotated this short flow, restore its turn on the same path.
+                if (!bulk_head && new_payload && !interactive_only && multipath_policy == 1 &&
+                    ordering_mode_ == ordering_flow_v2 && !intent_routing_enabled() &&
+                    requeued.wait == TxWindow::Send && active_tx_flows_.size() > 1 &&
+                    active_tx_flows_.back() == cid) {
+                    active_tx_flows_.splice(active_tx_flows_.begin(), active_tx_flows_, requeued.turn);
+                }
                 if (intent_bypass && active_tx_flows_.size() > 1) {
                     return process_tx_compat_packets(true);
                 }

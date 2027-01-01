@@ -1066,7 +1066,11 @@ namespace vmux {
         }
 
         status_.tx_acceleration_ = acceleration;
-        return acceleration ? forward_to_rx_socket() : true;
+        // Remember early XON/XOFF without starting a read before SYN-OK.
+        // The local socket may be handed off after SYN-OK; run() arms it.
+        if (!acceleration || !status_.connected_) return true;
+        if (!ingress_started_ && tx_socket_ && !tx_socket_->is_open()) return true;
+        return forward_to_rx_socket();
     }
 
     /**
