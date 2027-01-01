@@ -15,7 +15,9 @@
 #include <windows/ppp/tap/TapWindows.h>
 #else
 #include <common/unix/UnixAfx.h>
-#if defined(_MACOS)
+#if defined(_IPHONE)
+#include <ios/ppp/tap/TapIos.h>
+#elif defined(_MACOS)
 #include <darwin/ppp/tap/TapDarwin.h>
 #else
 #include <linux/ppp/tap/TapLinux.h>

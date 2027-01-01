@@ -13,19 +13,20 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         VPNController.shared.recoverStaleTunnelState()
         VPNController.shared.syncActiveProfileToSystemPreferences()
-
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        let rootViewController = ViewController()
-        window.rootViewController = rootViewController
-        window.makeKeyAndVisible()
-        self.window = window
-
-        if let url = launchOptions?[.url] as? URL {
-            DispatchQueue.main.async {
-                _ = rootViewController.handleDebugURL(url)
-            }
-        }
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(
+            name: "Default Configuration",
+            sessionRole: connectingSceneSession.role
+        )
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
     }
 
     func application(
@@ -33,6 +34,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
-        (window?.rootViewController as? ViewController)?.handleDebugURL(url) ?? false
+        let root = window?.rootViewController
+            ?? app.connectedScenes
+                .compactMap { ($0.delegate as? SceneDelegate)?.window?.rootViewController }
+                .first
+        return (root as? ViewController)?.handleDebugURL(url) ?? false
     }
 }
