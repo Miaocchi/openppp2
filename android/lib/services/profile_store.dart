@@ -225,15 +225,22 @@ cdnst.net          /cloudflare/tun''';
     Map<String, dynamic> options, {
     TelemetrySettings telemetry = TelemetrySettings.disabled,
   }) {
-    Map<String, dynamic> root;
+    // Corrupt or non-object profile JSON must fail closed. Falling back to
+    // [defaultJson] would silently point `client.server` at the template
+    // endpoint `ppp://192.168.0.24:20000/`. Callers such as HomePage already
+    // catch and surface connect-time exceptions.
+    final Object? decoded;
     try {
-      final decoded = jsonDecode(profileJson);
-      root = (decoded is Map) ? Map<String, dynamic>.from(decoded) : {};
-    } catch (_) {
-      // Fall back to default if the profile JSON is broken; better to ship a
-      // working config than refuse to connect.
-      root = Map<String, dynamic>.from(jsonDecode(defaultJson) as Map);
+      decoded = jsonDecode(profileJson);
+    } on FormatException {
+      rethrow;
+    } catch (e) {
+      throw FormatException('配置 JSON 无效: $e');
     }
+    if (decoded is! Map) {
+      throw const FormatException('配置 JSON 必须是对象');
+    }
+    final root = Map<String, dynamic>.from(decoded);
 
     // ---- dns block ----
     final dnsCfgRaw = options['dnsConfig'];
@@ -412,11 +419,11 @@ cdnst.net          /cloudflare/tun''';
     mux['mode'] = (options['muxMode'] ?? 'compat').toString();
     root['mux'] = mux;
 
-    // ---- LAN proxy bind override ----
-    // When [allowLan] is true, force the local http/socks proxy listeners to
-    // bind on 0.0.0.0 so other devices on the same Wi-Fi can use this device
-    // as a proxy. When false, lock them back onto loopback (127.0.0.1).
-    // In proxy-only mode, always use loopback unless allowLan is explicitly set.
+    // ---- LAN proxy bind override + launch-option ports ----
+    // Match native ApplyProxyModeDefaults: proxy-only listeners always use
+    // loopback. Only the TUN client can opt into LAN access.
+    // Saved launch-option ports override profile JSON when present; otherwise
+    // keep the profile's explicit http/socks ports (aligned with iOS).
     {
       final proxyOnly = options['proxyOnly'] == true;
       final allowLan = !proxyOnly && options['allowLan'] == true;
@@ -432,6 +439,14 @@ cdnst.net          /cloudflare/tun''';
           : <String, dynamic>{'port': 1080};
       hp['bind'] = bindAddr;
       sp['bind'] = bindAddr;
+      final httpPort = _proxyPort(options['httpProxyPort']);
+      if (httpPort != null) {
+        hp['port'] = httpPort;
+      }
+      final socksPort = _proxyPort(options['socksProxyPort']);
+      if (socksPort != null) {
+        sp['port'] = socksPort;
+      }
       client['http-proxy'] = hp;
       client['socks-proxy'] = sp;
       root['client'] = client;
@@ -555,7 +570,7 @@ cdnst.net          /cloudflare/tun''';
               node.subtitle.isNotEmpty ? node.subtitle : (_hostFromJson(node.json) ?? ''),
           flag: node.flag,
           json: node.json,
-          options: node.options.isEmpty ? prev.options : node.options,
+          options: _mergeLaunchOptions(prev.options, node.options),
           subscriptionUrl: url,
           subscriptionNodeId: node.id,
           subscriptionUpdatedAtMs: now,
@@ -797,6 +812,67 @@ cdnst.net          /cloudflare/tun''';
     mutate(next);
     if (_optionsEqual(current, next)) return;
     await setProfileOptions(id, next);
+  }
+
+  /// Overlay incoming subscription node options onto previously saved launch
+  /// options. Empty incoming maps leave the saved options unchanged.
+  static Map<String, dynamic> _mergeLaunchOptions(
+    Map<String, dynamic> existing,
+    Map<String, dynamic> incoming,
+  ) {
+    if (incoming.isEmpty) {
+      return Map<String, dynamic>.from(existing);
+    }
+    if (existing.isEmpty) {
+      return Map<String, dynamic>.from(incoming);
+    }
+    Map<String, dynamic> deepMerge(
+      Map<String, dynamic> a,
+      Map<String, dynamic> b,
+    ) {
+      final out = Map<String, dynamic>.from(a);
+      b.forEach((k, v) {
+        final current = out[k];
+        if (current is Map && v is Map) {
+          out[k] = deepMerge(
+            Map<String, dynamic>.from(current),
+            Map<String, dynamic>.from(v),
+          );
+        } else if (v is List) {
+          out[k] = List<dynamic>.from(v);
+        } else if (v is Map) {
+          out[k] = Map<String, dynamic>.from(v);
+        } else {
+          out[k] = v;
+        }
+      });
+      return out;
+    }
+
+    return deepMerge(
+      Map<String, dynamic>.from(existing),
+      Map<String, dynamic>.from(incoming),
+    );
+  }
+
+  static int? _proxyPort(dynamic value) {
+    int? parsed;
+    if (value is int) {
+      parsed = value;
+    } else if (value is double) {
+      // Reject fractional or non-finite values instead of truncating them
+      // with toInt(), which would turn 65535.9 into a valid port.
+      if (!value.isFinite || value != value.truncateToDouble()) {
+        return null;
+      }
+      parsed = value.toInt();
+    } else if (value is String) {
+      parsed = int.tryParse(value.trim());
+    }
+    if (parsed == null || parsed < 1 || parsed > 65535) {
+      return null;
+    }
+    return parsed;
   }
 
   static Map<String, dynamic> _deepCopy(Map<String, dynamic> src) {
