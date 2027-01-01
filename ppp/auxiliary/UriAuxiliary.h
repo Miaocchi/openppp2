@@ -62,6 +62,18 @@ namespace ppp {
                 ProtocolType&                           protocol,
                 YieldContext&                           y) noexcept;
             /**
+             * @brief Parses a URI using an optional coroutine yield context.
+             * @param y Coroutine yield context, or NULLPTR for synchronous resolution.
+             */
+            static ppp::string                          Parse(
+                const ppp::string&                      url,
+                ppp::string&                            hostname,
+                ppp::string&                            address,
+                ppp::string&                            path,
+                int&                                    port,
+                ProtocolType&                           protocol,
+                YieldContext*                           y) noexcept;
+            /**
              * @brief Parses a URI and optionally returns absolute URI text.
              * @param url URI string to parse.
              * @param hostname Parsed host name.
@@ -82,6 +94,19 @@ namespace ppp {
                 ProtocolType&                           protocol,
                 ppp::string*                            abs,
                 YieldContext&                           y) noexcept;
+            /**
+             * @brief Parses a URI with optional absolute output and a nullable yield context.
+             * @param y Coroutine yield context, or NULLPTR for synchronous resolution.
+             */
+            static ppp::string                          Parse(
+                const ppp::string&                      url,
+                ppp::string&                            hostname,
+                ppp::string&                            address,
+                ppp::string&                            path,
+                int&                                    port,
+                ProtocolType&                           protocol,
+                ppp::string*                            abs,
+                YieldContext*                           y) noexcept;
             /**
              * @brief Parses a URI with explicit resolver behavior control.
              * @param url URI string to parse.
@@ -104,6 +129,21 @@ namespace ppp {
                 ProtocolType&                           protocol,
                 ppp::string*                            abs,
                 YieldContext&                           y,
+                bool                                    resolver) noexcept;
+            /**
+             * @brief Parses a URI with explicit resolver control and a nullable yield context.
+             * @param y Coroutine yield context, or NULLPTR for synchronous resolution.
+             * @param resolver True to perform host resolution.
+             */
+            static ppp::string                          Parse(
+                const ppp::string&                      url,
+                ppp::string&                            hostname,
+                ppp::string&                            address,
+                ppp::string&                            path,
+                int&                                    port,
+                ProtocolType&                           protocol,
+                ppp::string*                            abs,
+                YieldContext*                           y,
                 bool                                    resolver) noexcept;
         };
     }

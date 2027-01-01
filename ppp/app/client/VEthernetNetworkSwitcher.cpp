@@ -2,6 +2,7 @@
 #include <ppp/app/client/VEthernetNetworkTcpipStack.h>
 #include <ppp/app/client/VEthernetNetworkSwitcher.h>
 #include <ppp/app/client/policy/PolicyRuntime.h>
+#include <ppp/app/client/policy/PolicyPacketGate.h>
 #include <ppp/app/client/policy/PolicySourceLoader.h>
 #include <ppp/app/client/policy/PolicyUpdateService.h>
 #include <ppp/app/client/policy/PolicyUpdateFetcher.h>
@@ -1012,7 +1013,9 @@ namespace ppp {
 
             /** @brief Handles native IPv4 packet input and forwards eligible NAT traffic. */
             bool VEthernetNetworkSwitcher::OnPacketInput(ppp::net::native::ip_hdr* packet, int packet_length, int header_length, int proto, bool vnet) noexcept {
-                if (!IsPolicyBusinessAllowed()) return true;
+                // Policy v2 fail-closed: consume IPv4 until the business gate opens so
+                // packets are not forwarded without a published policy snapshot.
+                if (policy::ConsumeIpv4UntilBusinessAllowed(IsPolicyBusinessAllowed())) return true;
                 if (packet_dispatch_->OnPacketInput(
                         packet, packet_length, header_length, proto, vnet)) {
                     return true;
@@ -1030,13 +1033,16 @@ namespace ppp {
 
             /** @brief Handles raw IPv6 packet input and forwards approved traffic. */
             bool VEthernetNetworkSwitcher::OnPacketInput(Byte* packet, int packet_length, bool vnet) noexcept {
-                if (HasPolicyV2()) return true;
+                // Policy v2 currently supports only ipv6:block. Consume raw IPv6 while
+                // client.policy is present so unmanaged IPv6 cannot bypass the gate.
+                if (policy::ConsumeIpv6WhenPolicyV2(HasPolicyV2())) return true;
                 return packet_dispatch_->OnPacketInput(packet, packet_length, vnet);
             }
 
             /** @brief Routes parsed IP frame to protocol-specific handlers. */
             bool VEthernetNetworkSwitcher::OnPacketInput(const std::shared_ptr<IPFrame>& packet) noexcept {
-                if (!IsPolicyBusinessAllowed()) return true;
+                // Same fail-closed IPv4/UDP/ICMP gate as native packet input.
+                if (policy::ConsumeIpv4UntilBusinessAllowed(IsPolicyBusinessAllowed())) return true;
                 return packet_dispatch_->OnPacketInput(packet);
             }
 

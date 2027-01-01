@@ -5,6 +5,7 @@
 #include <ppp/app/client/AssignedAddressManager.h>
 #include <ppp/app/client/QuicRejectRateLimiter.h>
 #include <ppp/app/client/dns/DnsController.h>
+#include <ppp/app/client/ClientDnsUdp53Dispatch.h>
 #include <ppp/configurations/AppConfiguration.h>
 #include <ppp/collections/Dictionary.h>
 #include <ppp/diagnostics/Error.h>
@@ -291,18 +292,30 @@ ANDROID_DNS_REDIRECT_TRACE(
                     resolver_udp_flow = NULLPTR != owner_->dns_controller_ &&
                         owner_->dns_controller_->ConsumeUdpFlow(sourceEP.port(), destEP);
                     if (!resolver_udp_flow) {
-                        if (NULLPTR != owner_->dns_controller_ &&
-                            owner_->dns_controller_->HandleQuery(owner_->dns_session_, packet, frame, messages)) {
+                        const std::shared_ptr<dns::DnsController> controller = owner_->dns_controller_;
+                        const std::shared_ptr<const dns::DnsSessionContext> session = owner_->dns_session_;
+                        const bool handle_query_succeeded = NULLPTR != controller &&
+                            controller->HandleQuery(session, packet, frame, messages);
+                        if (handle_query_succeeded) {
 #if defined(_ANDROID)
     ANDROID_DNS_REDIRECT_TRACE( "dns_redirect udp53 handled");
 #endif
                             return true;
                         }
-                        if (NULLPTR != owner_->dns_controller_) {
-                            owner_->dns_controller_->HandleResolverResponse(
-                                owner_->dns_session_, messages, sourceEP, destEP, ppp::vector<Byte>{});
+
+                        // HandleQuery failed. Keep the intended redirect fallback when the
+                        // DNS session can still tunnel the original query. If DNS is not
+                        // ready or already closed, do not swallow the packet as handled.
+                        const bool can_tunnel_fallback = DnsUdp53CanTunnelFallback(
+                            NULLPTR != controller,
+                            NULLPTR != controller && controller->IsClosed(),
+                            NULLPTR != session && session->IsActive());
+                        if (DnsUdp53ShouldConsume(handle_query_succeeded, can_tunnel_fallback)) {
+                            controller->HandleResolverResponse(
+                                session, messages, sourceEP, destEP, ppp::vector<Byte>{});
+                            return true;
                         }
-                        return true;
+                        return false;
                     }
                 }
 
