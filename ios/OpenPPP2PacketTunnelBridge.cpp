@@ -794,11 +794,9 @@ namespace
                         set_last_error("failed to create OpenPPP2 client");
                         return complete_start(tap, 1);
                     }
-                    // `ip` is already a host-order IPv4 uint32 from normalize_tunnel_addresses.
-                    // Boost.Asio make_address_v4(uint) has no error_code overload.
-                    const auto fake_ip_tun_address = boost::asio::ip::make_address_v4(
-                        static_cast<boost::asio::ip::address_v4::uint_type>(ip));
-                    if (!client->PreparePolicy(fake_ip_tun_address.to_uint(),
+                    // `ip` is network-order from IPEndPoint::GetAddress(). PreparePolicy
+                    // expects host order, matching Android/desktop callers.
+                    if (!client->PreparePolicy(ntohl(ip),
                             configuration->client.proxy_only))
                     {
                         set_last_error_from_diagnostics("failed to prepare client policy");
