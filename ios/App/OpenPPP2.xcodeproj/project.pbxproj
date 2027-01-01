@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		100000000000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000101 /* AppDelegate.swift */; };
+		10000000000000000000003E /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000147 /* SceneDelegate.swift */; };
 		100000000000000000000002 /* ViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000102 /* ViewController.swift */; };
 		100000000000000000000003 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000103 /* PacketTunnelProvider.swift */; };
 		100000000000000000000004 /* OpenPPP2PacketTunnelAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000104 /* OpenPPP2PacketTunnelAdapter.swift */; };
@@ -44,6 +45,7 @@
 		100000000000000000000138 /* RuntimeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000141 /* RuntimeStore.swift */; };
 		100000000000000000000139 /* TunnelRuntimeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000142 /* TunnelRuntimeBridge.swift */; };
 		10000000000000000000013A /* RuntimeControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000143 /* RuntimeControls.swift */; };
+		10000000000000000000013D /* RuntimeTrafficRate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000146 /* RuntimeTrafficRate.swift */; };
 		10000000000000000000013C /* SubscriptionUrlPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000145 /* SubscriptionUrlPolicy.swift */; };
 		10000000000000000000013B /* ProviderOwnedP2PDatagramTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000144 /* ProviderOwnedP2PDatagramTransport.swift */; };
 		100000000000000000000005 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 100000000000000000000105 /* NetworkExtension.framework */; };
@@ -82,6 +84,7 @@
 
 /* Begin PBXFileReference section */
 		100000000000000000000101 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		100000000000000000000147 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		100000000000000000000102 /* ViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewController.swift; sourceTree = "<group>"; };
 		100000000000000000000103 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
 		100000000000000000000104 /* OpenPPP2PacketTunnelAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenPPP2PacketTunnelAdapter.swift; sourceTree = "<group>"; };
@@ -123,6 +126,7 @@
 		100000000000000000000141 /* RuntimeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime/RuntimeStore.swift; sourceTree = "<group>"; };
 		100000000000000000000142 /* TunnelRuntimeBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime/TunnelRuntimeBridge.swift; sourceTree = "<group>"; };
 		100000000000000000000143 /* RuntimeControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime/RuntimeControls.swift; sourceTree = "<group>"; };
+		100000000000000000000146 /* RuntimeTrafficRate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime/RuntimeTrafficRate.swift; sourceTree = "<group>"; };
 		100000000000000000000201 /* OpenPPP2.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenPPP2.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		100000000000000000000202 /* OpenPPP2PacketTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OpenPPP2PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -165,6 +169,7 @@
 			isa = PBXGroup;
 			children = (
 				100000000000000000000101 /* AppDelegate.swift */,
+				100000000000000000000147 /* SceneDelegate.swift */,
 				100000000000000000000102 /* ViewController.swift */,
 				100000000000000000000123 /* AppModels.swift */,
 				100000000000000000000124 /* ProfileStore.swift */,
@@ -176,6 +181,7 @@
 				100000000000000000000141 /* RuntimeStore.swift */,
 				100000000000000000000142 /* TunnelRuntimeBridge.swift */,
 				100000000000000000000143 /* RuntimeControls.swift */,
+				100000000000000000000146 /* RuntimeTrafficRate.swift */,
 				100000000000000000000127 /* SelectProfileViewController.swift */,
 				100000000000000000000128 /* ProfilesViewController.swift */,
 				100000000000000000000129 /* ProfileEditViewController.swift */,
@@ -334,6 +340,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				100000000000000000000001 /* AppDelegate.swift in Sources */,
+				10000000000000000000003E /* SceneDelegate.swift in Sources */,
 				100000000000000000000002 /* ViewController.swift in Sources */,
 				100000000000000000000023 /* AppModels.swift in Sources */,
 				100000000000000000000024 /* ProfileStore.swift in Sources */,
@@ -345,6 +352,7 @@
 				100000000000000000000138 /* RuntimeStore.swift in Sources */,
 				100000000000000000000139 /* TunnelRuntimeBridge.swift in Sources */,
 				10000000000000000000013A /* RuntimeControls.swift in Sources */,
+				10000000000000000000013D /* RuntimeTrafficRate.swift in Sources */,
 				100000000000000000000027 /* SelectProfileViewController.swift in Sources */,
 				100000000000000000000028 /* ProfilesViewController.swift in Sources */,
 				100000000000000000000029 /* ProfileEditViewController.swift in Sources */,
