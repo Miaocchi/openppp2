@@ -245,7 +245,16 @@ OPENPPP2_VMUX_DST_SEED=156 ./build/test/vmux_multipath_dst_test
 OPENPPP2_VMUX_DST_SEEDS=16 ./build/test/vmux_multipath_dst_test
 ```
 
-失败时打印种子。该独立目标不驱动 `vmux_net`：`vmux_net::now_tick()` 读取 `Executors::GetTickCount()`，可靠性维护定时器是墙钟 `steady_timer`。完整 `vmux_net` 模拟需要可注入时钟，以及与根构建链接的假 `IMuxTransport`。
+失败时打印种子。该独立目标驱动可靠性与路径管理组件。完整 `vmux_net` 模拟由根构建目标 `vmux_net_dst_test` 完成：
+
+```bash
+cmake -S . -B build/vmux-net-dst -DENABLE_VMUX_NET_DST_TEST=ON -DTHIRD_PARTY_LIBRARY_DIR=/path/to/native-deps
+cmake --build build/vmux-net-dst --target vmux_net_dst_test
+./build/vmux-net-dst/vmux_net_dst_test
+OPENPPP2_VMUX_NET_DST_SEED=162 ./build/vmux-net-dst/vmux_net_dst_test
+```
+
+该目标在真实 `vmux_net` 实例上安装 `TickClock` / `TickTimer`，并通过假 `IMuxTransport` 交换帧。
 
 ### 多路径加密与集成检查
 

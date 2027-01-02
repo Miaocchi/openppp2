@@ -220,6 +220,7 @@ OPTION(ENABLE_P2P_V2_PRODUCTION "Enable authenticated P2P v2 production capabili
 OPTION(ENABLE_VMUX_CHURN_TEST "Build the root-linked VMUX carrier churn test" OFF)
 OPTION(ENABLE_VMUX_PROFILE_BENCHMARK "Build the offline VMUX link profile benchmark" OFF)
 OPTION(ENABLE_VMUX_RECEIVE_SEMANTICS_TEST "Build the root-linked VMUX receive-semantics test" OFF)
+OPTION(ENABLE_VMUX_NET_DST_TEST "Build the root-linked VMUX vmux_net deterministic simulation test" OFF)
 OPTION(ENABLE_COVERAGE "Enable LLVM source coverage instrumentation" OFF)
 SET(ENABLE_XTCP_DEFAULT OFF)
 IF(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
@@ -757,6 +758,19 @@ IF(ENABLE_VMUX_RECEIVE_SEMANTICS_TEST)
     ADD_TEST(NAME vmux_multipath_routing_test
         COMMAND vmux_receive_semantics_test --multipath-routing)
     SET_TESTS_PROPERTIES(vmux_multipath_routing_test PROPERTIES LABELS "mux;multipath;offline")
+ENDIF()
+
+IF(ENABLE_VMUX_NET_DST_TEST)
+    ENABLE_TESTING()
+    ADD_EXECUTABLE(vmux_net_dst_test
+        tests/cpp/vmux_net_dst_test.cpp)
+    TARGET_LINK_LIBRARIES(vmux_net_dst_test openppp2_lib)
+    IF(PLATFORM_SYSTEM_LINUX)
+        TARGET_LINK_OPTIONS(vmux_net_dst_test PRIVATE
+            "-Wl,--no-export-dynamic,--exclude-libs,libopenppp2_lib.a:libxtcp_static.a")
+    ENDIF()
+    ADD_TEST(NAME vmux_net_dst_test COMMAND vmux_net_dst_test)
+    SET_TESTS_PROPERTIES(vmux_net_dst_test PROPERTIES LABELS "mux;multipath;offline;dst")
 ENDIF()
 
 IF(ENABLE_TESTS)
