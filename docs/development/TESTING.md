@@ -248,6 +248,20 @@ bash tools/run_xtcp_fault_suite.sh --full # full upstream XTCP CTest suite
 
 Optional libFuzzer targets (`vmux_ack_frame_fuzz`, `vmux_fec_frame_fuzz`, `vmux_flow_control_fuzz`) exercise untrusted VMUX reliability and flow-control bytes without starting PPP or modifying host network state. Configure `tests/cpp` with Clang and `-DENABLE_VMUX_FUZZ=ON`; see [VMUX fuzz targets](../../tests/fuzz/README.md).
 
+### VMUX / multipath deterministic simulation
+
+`vmux_multipath_dst_test` drives the production ACK tracker, retransmit buffer, reorder buffer, send/receive admission, FEC codec, `PathManager`, and `PathScheduler` under one seed. Simulated TCP carriers keep in-order delivery on each live carrier; the seed controls delay, cross-carrier reordering, ACK timing, duplication from retransmission, and carrier failure/recovery. The same seed is run twice and the event traces must match. There is no wall-clock sleep.
+
+```bash
+cmake -S tests/cpp -B build/test -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/test --target vmux_multipath_dst_test
+./build/test/vmux_multipath_dst_test
+OPENPPP2_VMUX_DST_SEED=156 ./build/test/vmux_multipath_dst_test
+OPENPPP2_VMUX_DST_SEEDS=16 ./build/test/vmux_multipath_dst_test
+```
+
+A failure prints the seed. `vmux_net` itself is not driven by this standalone target: `vmux_net::now_tick()` uses `Executors::GetTickCount()` and the reliability maintenance timer is a wall-clock `steady_timer`. Full `vmux_net` simulation needs an injectable clock plus a root-linked fake `IMuxTransport`.
+
 ### Multipath crypto and integration checks
 
 - Cross-check multipath Noise/AEAD reference vectors using `python3 tests/crypto/multipath_reference_vectors.py` (with `tests/crypto/requirements-multipath.txt` installed in a venv).
