@@ -16,8 +16,6 @@
 #include <ppp/net/Socket.h>
 #include <ppp/net/IPEndPoint.h>
 
-#include <thread>
-
 #if defined(__cplusplus)
 extern "C" {
 #endif
@@ -112,28 +110,6 @@ namespace lwip {
     static bool                                         close_posted_     = false;
     static bool                                         close_completed_  = false;
     static bool                                         worker_running_   = false;
-    static std::thread                                  worker_;
-    /* Destroyed before worker_ and closecv_. Joins a finished worker so the
-     * thread object is not still joinable at process exit, and so closecv_
-     * is not destroyed while the worker is still inside notify_all(). */
-    struct NetstackWorkerJoin {
-        ~NetstackWorkerJoin() noexcept {
-            if (!worker_.joinable()) {
-                return;
-            }
-            bool running = false;
-            {
-                SynchronizedObjectScope scope_(closelock_);
-                running = worker_running_;
-            }
-            if (running) {
-                worker_.detach();
-            }
-            else {
-                worker_.join();
-            }
-        }
-    } static_worker_join_;
 
     class NetstackInternal final {
     public:
@@ -186,13 +162,10 @@ namespace lwip {
                 closecv_.notify_all();
             };
 
-        // Keep the worker joinable so wait_closed() can wait until the thread
-        // has finished notifying closecv_. A detached worker can still be inside
-        // that notify while process-exit destroys the condition variable.
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        worker_ = std::thread(thread_start);
+        // The executor thread is intentionally detached because the netstack owns the context lifetime.
+        // The captured executor is the only shared resource needed to keep the loop valid until shutdown.
+        std::thread executor(thread_start);
+        executor.detach();
     }
 
     void NetstackInternal::stop() noexcept {
@@ -1063,20 +1036,11 @@ namespace lwip {
         /* close() signals close_completed_ only after the worker context has
          * been stopped; worker_running_ then flips false as the worker unwinds.
          * The deadline keeps shutdown bounded even if that path were skipped. */
-        bool completed = false;
-        {
-            std::unique_lock<SynchronizedObject> scope_(closelock_);
-            completed = closecv_.wait_for(scope_, std::chrono::seconds(5),
-                []() noexcept {
-                    return close_completed_ && !worker_running_;
-                });
-        }
-        // worker_running_ becomes false before the worker notifies closecv_.
-        // Join so the notify has returned before a caller can destroy closecv_.
-        if (completed && worker_.joinable()) {
-            worker_.join();
-        }
-        return completed;
+        std::unique_lock<SynchronizedObject> scope_(closelock_);
+        return closecv_.wait_for(scope_, std::chrono::seconds(5), 
+            []() noexcept {
+                return close_completed_ && !worker_running_;
+            });
     }
 
     void netstack::close(int nat) noexcept {

@@ -43,7 +43,6 @@
 #include <ppp/tap/ITap.h>
 #include <ppp/threading/Executors.h>
 #include <linux/ppp/tap/TapLinux.h>
-#include <libtcpip/netstack.h>
 
 #include <atomic>
 #include <chrono>
@@ -745,14 +744,6 @@ int main() {
     ppp::global::cctor();
     return ppp::threading::Executors::Run(nullptr, [](int, const char**) noexcept {
         const int rc = RunScenarios();
-        // VEthernet::Open starts the process-wide lwIP loopback worker.
-        // Close and join that worker before static destruction of
-        // lwip::closecv_; otherwise ThreadSanitizer reports a race between
-        // the worker's notify and the condvar destructor.
-        // See common/libtcpip/netstack.h wait_closed() and
-        // ppp/ethernet/VEthernet.cpp NetstackTryExit().
-        lwip::netstack::close();
-        lwip::netstack::wait_closed();
         ppp::threading::Executors::Exit();
         return rc;
     });
