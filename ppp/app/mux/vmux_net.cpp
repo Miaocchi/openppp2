@@ -1435,6 +1435,9 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
                 reliability_timer_->cancel();
                 reliability_timer_.reset();
             }
+            if (NULLPTR != tick_timer_) {
+                tick_timer_->Cancel();
+            }
             rtx_.Clear();
             ack_trackers_.clear();
             ack_blocks_.clear();
@@ -4738,8 +4741,22 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         }
     }
 
+    uint64_t vmux_net::now_tick() const noexcept {
+        const ppp::threading::TickClock* clock = tick_clock_.get();
+        return NULLPTR != clock ? clock->NowMs() : ppp::threading::Executors::GetTickCount();
+    }
+
+    void vmux_net::set_tick_clock(const std::shared_ptr<ppp::threading::TickClock>& clock) noexcept {
+        tick_clock_ = clock;
+    }
+
+    void vmux_net::set_tick_timer(const std::shared_ptr<ppp::threading::TickTimer>& timer) noexcept {
+        tick_timer_ = timer;
+    }
+
     void vmux_net::reliability_tick() noexcept {
-        if (base_.disposed_.load(std::memory_order_acquire) || NULLPTR == reliability_timer_) {
+        if (base_.disposed_.load(std::memory_order_acquire) ||
+            (NULLPTR == reliability_timer_ && NULLPTR == tick_timer_)) {
             return;
         }
 
@@ -4791,6 +4808,14 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
         }
 
         std::weak_ptr<vmux_net> weak = weak_from_this();
+        if (NULLPTR != tick_timer_) {
+            tick_timer_->Arm(PPP_MUX_RELIABILITY_TIMER_MS, [weak]() noexcept {
+                if (std::shared_ptr<vmux_net> self = weak.lock()) {
+                    self->reliability_tick();
+                }
+            });
+            return;
+        }
         reliability_timer_->expires_after(std::chrono::milliseconds(PPP_MUX_RELIABILITY_TIMER_MS));
         reliability_timer_->async_wait(
             [weak](const boost::system::error_code& ec) noexcept {
@@ -4804,7 +4829,14 @@ void trace_flow_open(const boost::asio::ip::tcp::socket& socket, std::uint32_t c
     }
 
     void vmux_net::start_reliability_timer() noexcept {
-        if (!reliability_on_ || NULLPTR != reliability_timer_ || NULLPTR == strand_) {
+        if (!reliability_on_ || NULLPTR == strand_) {
+            return;
+        }
+        if (NULLPTR != tick_timer_) {
+            reliability_tick();
+            return;
+        }
+        if (NULLPTR != reliability_timer_) {
             return;
         }
 
