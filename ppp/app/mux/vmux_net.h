@@ -26,6 +26,7 @@
 #include <ppp/app/multipath/VmuxPathEstimator.h>
 #include <ppp/app/multipath/PoolController.h>
 #include <ppp/app/multipath/RuntimeState.h>
+#include <ppp/threading/TickClock.h>
 #include <string>
 
 namespace vmux {
@@ -707,7 +708,11 @@ namespace vmux {
         uint32_t                                                                    generate_id() noexcept;
 
         /** @brief Return current monotonic tick count in milliseconds. */
-        static uint64_t                                                             now_tick() noexcept { return ppp::threading::Executors::GetTickCount(); }
+        uint64_t                                                                    now_tick() const noexcept;
+        /** @brief Install a TickClock. Null restores Executors::GetTickCount(). */
+        void                                                                        set_tick_clock(const std::shared_ptr<ppp::threading::TickClock>& clock) noexcept;
+        /** @brief Install a TickTimer used by the reliability maintenance loop. */
+        void                                                                        set_tick_timer(const std::shared_ptr<ppp::threading::TickTimer>& timer) noexcept;
 
     private:
         /** @brief Attach one validated carrier to the scheduling containers. Caller holds syncobj_. */
@@ -1230,6 +1235,8 @@ namespace vmux {
         uint64_t                                                                    srtt_ms_ = 0;              ///< Smoothed RTT estimate in ms (0 = no sample yet).
         uint64_t                                                                    app_tx_idle_since_ms_ = 0;
         std::shared_ptr<boost::asio::steady_timer>                                  reliability_timer_; ///< Maintenance timer (ACK delay / PTO / FEC flush).
+        std::shared_ptr<ppp::threading::TickClock>                                  tick_clock_; ///< Null keeps the production Executors tick.
+        std::shared_ptr<ppp::threading::TickTimer>                                  tick_timer_; ///< Null keeps the production steady_timer.
 
         ppp::app::mux::MuxFecEncoder                                                fec_encoder_;       ///< Send-side running parity group (strand-affine).
         vmux::list<fec_rx_group>                                                    fec_groups_;        ///< Receive-side pending parity groups (strand-affine).

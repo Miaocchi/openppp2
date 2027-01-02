@@ -248,6 +248,29 @@ bash tools/run_xtcp_fault_suite.sh --full # full upstream XTCP CTest suite
 
 Optional libFuzzer targets (`vmux_ack_frame_fuzz`, `vmux_fec_frame_fuzz`, `vmux_flow_control_fuzz`) exercise untrusted VMUX reliability and flow-control bytes without starting PPP or modifying host network state. Configure `tests/cpp` with Clang and `-DENABLE_VMUX_FUZZ=ON`; see [VMUX fuzz targets](../../tests/fuzz/README.md).
 
+### VMUX / multipath deterministic simulation
+
+`vmux_multipath_dst_test` drives the production ACK tracker, retransmit buffer, reorder buffer, send/receive admission, FEC codec, `PathManager`, and `PathScheduler` under one seed. Simulated TCP carriers keep in-order delivery on each live carrier; the seed controls delay, cross-carrier reordering, ACK timing, duplication from retransmission, and carrier failure/recovery. The same seed is run twice and the event traces must match. There is no wall-clock sleep.
+
+```bash
+cmake -S tests/cpp -B build/test -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/test --target vmux_multipath_dst_test
+./build/test/vmux_multipath_dst_test
+OPENPPP2_VMUX_DST_SEED=156 ./build/test/vmux_multipath_dst_test
+OPENPPP2_VMUX_DST_SEEDS=16 ./build/test/vmux_multipath_dst_test
+```
+
+A failure prints the seed. The standalone target drives the reliability and path-manager components. Full `vmux_net` simulation is the root-linked `vmux_net_dst_test`:
+
+```bash
+cmake -S . -B build/vmux-net-dst -DENABLE_VMUX_NET_DST_TEST=ON -DTHIRD_PARTY_LIBRARY_DIR=/path/to/native-deps
+cmake --build build/vmux-net-dst --target vmux_net_dst_test
+./build/vmux-net-dst/vmux_net_dst_test
+OPENPPP2_VMUX_NET_DST_SEED=162 ./build/vmux-net-dst/vmux_net_dst_test
+```
+
+That target installs `TickClock` / `TickTimer` on real `vmux_net` instances and exchanges frames through a fake `IMuxTransport`.
+
 ### Multipath crypto and integration checks
 
 - Cross-check multipath Noise/AEAD reference vectors using `python3 tests/crypto/multipath_reference_vectors.py` (with `tests/crypto/requirements-multipath.txt` installed in a venv).
@@ -335,6 +358,7 @@ All of these options default to `OFF`:
 | `ENABLE_COVERAGE` | Adds LLVM coverage instrumentation on non-MSVC toolchains. |
 | `ENABLE_VMUX_CHURN_TEST` | Builds and registers the root-linked VMUX carrier-churn integration test. |
 | `ENABLE_VMUX_RECEIVE_SEMANTICS_TEST` | Builds and registers the root-linked VMUX receive-semantics test. |
+| `ENABLE_VMUX_NET_DST_TEST` | Builds and registers the root-linked VMUX `vmux_net` deterministic simulation test. |
 | `ENABLE_ASAN`, `ENABLE_UBSAN` | Enable diagnostic sanitizer flags in the root project; not production build modes. |
 
 Production build options are explicit by profile. Linux generic builds keep

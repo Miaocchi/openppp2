@@ -233,6 +233,29 @@ bash tools/run_xtcp_fault_suite.sh --full # 完整上游 XTCP CTest 套件
 
 可选 libFuzzer targets（`vmux_ack_frame_fuzz`、`vmux_fec_frame_fuzz`、`vmux_flow_control_fuzz`）用于在不启动 PPP 或修改宿主网络状态的前提下测试不可信 VMUX 可靠性与流控字节输入。使用 Clang 与 `-DENABLE_VMUX_FUZZ=ON` 配置 `tests/cpp`；命令见 [VMUX fuzz targets](../../tests/fuzz/README.md)。
 
+### VMUX / 多路径确定性模拟
+
+`vmux_multipath_dst_test` 在单一种子下驱动生产 ACK tracker、重传缓冲、重排缓冲、收发准入、FEC codec、`PathManager` 与 `PathScheduler`。模拟 TCP 承载在存活期间保持按序交付；种子控制时延、跨承载重排、ACK 时机、重传造成的重复以及承载故障/恢复。同一种子运行两次，事件轨迹必须一致。测试不使用墙钟睡眠。
+
+```bash
+cmake -S tests/cpp -B build/test -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/test --target vmux_multipath_dst_test
+./build/test/vmux_multipath_dst_test
+OPENPPP2_VMUX_DST_SEED=156 ./build/test/vmux_multipath_dst_test
+OPENPPP2_VMUX_DST_SEEDS=16 ./build/test/vmux_multipath_dst_test
+```
+
+失败时打印种子。该独立目标驱动可靠性与路径管理组件。完整 `vmux_net` 模拟由根构建目标 `vmux_net_dst_test` 完成：
+
+```bash
+cmake -S . -B build/vmux-net-dst -DENABLE_VMUX_NET_DST_TEST=ON -DTHIRD_PARTY_LIBRARY_DIR=/path/to/native-deps
+cmake --build build/vmux-net-dst --target vmux_net_dst_test
+./build/vmux-net-dst/vmux_net_dst_test
+OPENPPP2_VMUX_NET_DST_SEED=162 ./build/vmux-net-dst/vmux_net_dst_test
+```
+
+该目标在真实 `vmux_net` 实例上安装 `TickClock` / `TickTimer`，并通过假 `IMuxTransport` 交换帧。
+
 ### 多路径加密与集成检查
 
 - 使用 `python3 tests/crypto/multipath_reference_vectors.py`（在独立 venv 中安装 `tests/crypto/requirements-multipath.txt`）交叉验证多路径 Noise/AEAD 参考向量。

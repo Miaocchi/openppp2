@@ -773,6 +773,21 @@ openppp2_add_cpp_test(vmux_qa001_fec_race_test SOURCES
     vmux_qa001_fec_race_test.cpp)
 openppp2_add_cpp_test(vmux_qa001_ack_malicious_test SOURCES
     vmux_qa001_ack_malicious_test.cpp)
+openppp2_add_cpp_test(vmux_multipath_dst_test SOURCES
+    vmux_multipath_dst_test.cpp
+    "${OPENPPP2_ROOT}/ppp/app/multipath/PathControl.cpp"
+    "${OPENPPP2_ROOT}/ppp/app/multipath/PathManager.cpp"
+    ${OPENPPP2_VMUX_CONFIG_SOURCES})
+target_link_libraries(vmux_multipath_dst_test PRIVATE
+    boost_filesystem Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+foreach(property COMPILE_OPTIONS COMPILE_DEFINITIONS LINK_OPTIONS)
+    get_target_property(vmux_dst_fixture_property multipath_configuration_test ${property})
+    if(vmux_dst_fixture_property)
+        set_property(TARGET vmux_multipath_dst_test APPEND PROPERTY
+            ${property} ${vmux_dst_fixture_property})
+    endif()
+endforeach()
+set_tests_properties(vmux_multipath_dst_test PROPERTIES LABELS "mux;multipath;offline;dst")
 openppp2_add_cpp_test(mux_transport_adapter_test SOURCES
     mux_transport_adapter_test.cpp)
 target_link_libraries(mux_transport_adapter_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)

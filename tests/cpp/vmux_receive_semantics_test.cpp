@@ -538,7 +538,7 @@ struct vmux_net_test_access {
         const ppp::app::multipath::PathTelemetry& telemetry,
         std::size_t live_carriers) {
         return RunOnStrand(mux, [&]() {
-            vmux_net::AdaptiveCreditBatch batch{vmux_net::now_tick(), live_carriers};
+            vmux_net::AdaptiveCreditBatch batch{mux.now_tick(), live_carriers};
             return mux.adaptive_send_credit(link, telemetry, batch);
         });
     }
@@ -659,7 +659,7 @@ struct vmux_net_test_access {
     static bool TrackOutstanding(vmux_net& mux, std::uint16_t id, int bytes) {
         return RunOnStrand(mux, [&]() {
             return mux.rtx_.Track(0, id, mux.make_byte_array(bytes), bytes,
-                vmux_net::now_tick(), 1024 * 1024, id);
+                mux.now_tick(), 1024 * 1024, id);
         });
     }
 
