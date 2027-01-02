@@ -2,7 +2,7 @@
 
 > Status: Active
 > Type: Development guide
-> Last verified: 2026-12-06
+> Last verified: 2027-01-02
 >
 > **Purpose:** Select and run the test entry point that actually covers the changed surface.
 > **Audience:** Contributors and CI maintainers.
@@ -28,6 +28,19 @@ scripts/run-cpp-tests.sh
 ```
 
 That project requires CMake 3.16 or newer, a C++17-capable compiler, OpenSSL, and Ninja because the script selects it explicitly. It writes its build tree to `build/test`.
+
+### Linux TUN-fd boundary DST
+
+On Linux, `tap_core_socketpair_dst_test` covers TAP read, write, EOF, and `TapLinux::From` with an unprivileged `socketpair`. `tun_fd_boundary_dst_test` sits one layer above that seam: it wraps the same kind of socketpair with production `TapLinux::From`, opens `VEthernet`, and checks UDP echo, ICMP echo reply, TCP SYN observation, IPv6 delivery, fragment reassembly, malformed input, reconnect, seeded packet order, and teardown after peer close.
+
+```bash
+cmake -S tests/cpp -B build/test -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/test --target tap_core_socketpair_dst_test tun_fd_boundary_dst_test
+./build/test/tap_core_socketpair_dst_test
+./build/test/tun_fd_boundary_dst_test
+```
+
+These tests use only `socketpair` descriptors. They do not open `/dev/net/tun`, install routes, or start `ppp`. A passing run covers the exercised Linux packet and teardown paths; it is not a kernel TUN, Android `protect(fd)`, or live client/server session result.
 
 ### Focused P2P V2 Isolation
 

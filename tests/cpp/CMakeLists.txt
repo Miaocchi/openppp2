@@ -1337,6 +1337,72 @@ if(ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     # BufferswapAllocator is stubbed, so its typeinfo is not linked.
     target_compile_options(tap_core_socketpair_dst_test PRIVATE -fno-sanitize=vptr)
 endif()
+
+enable_language(C)
+file(GLOB OPENPPP2_TUN_FD_DST_LWIP_SOURCES
+    "${OPENPPP2_ROOT}/common/lwip/my/*.c"
+    "${OPENPPP2_ROOT}/common/lwip/core/*.c"
+    "${OPENPPP2_ROOT}/common/lwip/core/ipv4/*.c"
+    "${OPENPPP2_ROOT}/common/lwip/core/ipv6/*.c"
+    "${OPENPPP2_ROOT}/common/lwip/api/*.c")
+set_source_files_properties(${OPENPPP2_TUN_FD_DST_LWIP_SOURCES} PROPERTIES
+    LANGUAGE C
+    COMPILE_DEFINITIONS "_DEFAULT_SOURCE")
+openppp2_add_cpp_test(tun_fd_boundary_dst_test SOURCES
+    tun_fd_boundary_dst_test.cpp
+    support/tun_fd_dst_composition_stub.cpp
+    ${OPENPPP2_TUN_FD_DST_LWIP_SOURCES}
+    "${OPENPPP2_ROOT}/common/libtcpip/netstack.cpp"
+    "${OPENPPP2_ROOT}/common/libtcpip/netstack_cc.cpp"
+    "${OPENPPP2_ROOT}/common/libtcpip/netstack_outbound.cpp"
+    "${OPENPPP2_ROOT}/common/unix/UnixAfx.cpp"
+    "${OPENPPP2_ROOT}/common/unix/net/UnixSocketAcceptor.cpp"
+    "${OPENPPP2_ROOT}/common/aesni/aes.cpp"
+    "${OPENPPP2_ROOT}/linux/ppp/diagnostics/UnixStackTrace.cpp"
+    "${OPENPPP2_ROOT}/linux/ppp/tap/TapLinux.cpp"
+    "${OPENPPP2_ROOT}/ppp/tap/ITap.cpp"
+    "${OPENPPP2_ROOT}/ppp/ethernet/VEthernet.cpp"
+    "${OPENPPP2_ROOT}/ppp/ethernet/VNetstack.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/packet/IPFragment.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/packet/IPFrame.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/packet/UdpFrame.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/packet/IcmpFrame.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/native/checksum.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/native/rib.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/Socket.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/SocketAcceptor.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/IPEndPoint.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/Ipep.cpp"
+    "${OPENPPP2_ROOT}/ppp/net/asio/IAsynchronousWriteIoQueue.cpp"
+    "${OPENPPP2_ROOT}/ppp/io/File.cpp"
+    "${OPENPPP2_ROOT}/ppp/stdafx.cpp"
+    "${OPENPPP2_ROOT}/ppp/Random.cpp"
+    "${OPENPPP2_ROOT}/ppp/hash/hash_bytes.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/EVP.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/rc4.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/md5.cpp"
+    "${OPENPPP2_ROOT}/ppp/cryptography/digest.cpp"
+    "${OPENPPP2_ROOT}/ppp/auxiliary/StringAuxiliary.cpp"
+    "${OPENPPP2_ROOT}/ppp/DateTime.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/Thread.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/Executors.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/Timer.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/BufferswapAllocator.cpp"
+    "${OPENPPP2_ROOT}/ppp/threading/BufferblockAllocator.cpp"
+    "${OPENPPP2_ROOT}/ppp/coroutines/YieldContext.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Error.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/ErrorHandler.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/Telemetry.cpp"
+    "${OPENPPP2_ROOT}/ppp/diagnostics/LinkTelemetry.cpp")
+target_include_directories(tun_fd_boundary_dst_test PRIVATE
+    "${OPENPPP2_ROOT}/common/lwip/include"
+    "${OPENPPP2_ROOT}/common/lwip/my")
+target_compile_definitions(tun_fd_boundary_dst_test PRIVATE
+    BUDDY_ALLOC_IMPLEMENTATION
+    _DEFAULT_SOURCE)
+target_link_libraries(tun_fd_boundary_dst_test PRIVATE
+    boost_context boost_filesystem boost_regex Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+set_tests_properties(tun_fd_boundary_dst_test PROPERTIES LABELS "offline;dataplane" TIMEOUT 60)
 endif()
 openppp2_add_cpp_test(snapshot_map_test SOURCES
     snapshot_map_test.cpp)

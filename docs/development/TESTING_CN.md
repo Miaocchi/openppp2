@@ -2,7 +2,7 @@
 
 > Status: Active
 > Type: Development guide
-> Last verified: 2026-12-06
+> Last verified: 2027-01-02
 >
 > **用途：**选择并运行真正覆盖所改界面的测试入口。
 > **适用对象：**贡献者和 CI 维护者。
@@ -28,6 +28,19 @@ scripts/run-cpp-tests.sh
 ```
 
 该项目需要 CMake 3.16 或更高版本、支持 C++17 的编译器、OpenSSL 和 Ninja（脚本明确选择它）。构建目录为 `build/test`。
+
+### Linux TUN fd 边界 DST
+
+在 Linux 上，`tap_core_socketpair_dst_test` 用非特权 `socketpair` 覆盖 TAP 读、写、EOF 和 `TapLinux::From`。`tun_fd_boundary_dst_test` 位于该缝合点之上：用生产 `TapLinux::From` 包装同类 socketpair，打开 `VEthernet`，并检查 UDP 回显、ICMP 回显应答、TCP SYN 观察、IPv6 投递、分片重组、畸形输入、重连、固定种子包序，以及 peer close 后的拆除。
+
+```bash
+cmake -S tests/cpp -B build/test -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/test --target tap_core_socketpair_dst_test tun_fd_boundary_dst_test
+./build/test/tap_core_socketpair_dst_test
+./build/test/tun_fd_boundary_dst_test
+```
+
+这些测试只使用 `socketpair` 描述符。它们不打开 `/dev/net/tun`、不安装路由、也不启动 `ppp`。通过只说明已执行的 Linux 报文和拆除路径；不等于内核 TUN、Android `protect(fd)` 或真实 client/server 会话结果。
 
 ### 聚焦 P2P v2 隔离验收
 
